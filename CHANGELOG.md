@@ -7,6 +7,59 @@ All notable changes to ColdLight. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **The detection class can be assessed at all.** `coldlight_detect` was
+  write-only: it had no `load`, `read` or `parse` function of any kind, so
+  `detect validate` emitted a worksheet for a human and nothing could read an
+  answer back. The ledger's detection row was appended **unconditionally** as
+  NOT ASSESSED without opening a file — the same defect as the hard-coded
+  ASSESSED the dependency row carried, pointing the other way. A class no
+  evidence can move is not a cautious class, it is an unfalsifiable one, and
+  for the module whose entire purpose is answering *"would we have noticed?"*
+  that was the worst place in the tool for it to be.
+
+  ```bash
+  coldlight detect validate --db hits.db --out worksheet.md \
+                            --json detection.json   # the sheet to fill in
+  coldlight detect outcomes detection.json --db hits.db
+  ```
+
+  The row now reaches every status it should: NOT ASSESSED with no sheet,
+  NOT ASSESSED with an unanswered one, PARTIAL part-way through, ASSESSED
+  when every row is answered, FAILED when the sheet cannot be read.
+  - **The three outcomes are the worksheet's own**, not a new vocabulary —
+    *alerted / logged, not alerted / no telemetry* is what it has always
+    asked for. So is the rule for what counts as a finding, which its
+    closing line already stated: *"Every row that is not 'alerted' is a
+    detection-engineering backlog item."* For every other class a finding is
+    something wrong with the thing assessed; for this one it is something
+    wrong with the watching.
+  - **Unanswered is not an answer.** A sheet nobody filled in is the file
+    most likely to exist, because generating it is the easy half — so an
+    all-unanswered sheet keeps the class NOT ASSESSED, with the hit count as
+    its denominator. Counting it would make the row mean "somebody ran a
+    command" rather than "somebody looked".
+  - **An outcome this version does not recognise raises.** Both ways of being
+    lenient are wrong: reading `"detected"` as *alerted* invents coverage
+    nobody demonstrated, and reading it as unanswered discards work somebody
+    did. Spelling is forgiven (case, spaces, hyphens); meaning is not
+    guessed, and the error names the three words accepted.
+  - **Keyed on `run_id`**, already the hits table's PRIMARY KEY and already
+    how hits are de-duplicated, so a recorded answer survives new hits
+    arriving, the export being re-ordered and the sheet being regenerated.
+  - **The sheet is separate from the markdown worksheet on purpose.**
+    Parsing a markdown file a human has edited freely is the fragile path,
+    and a mis-parse here would either invent detection coverage or throw away
+    real work. The structure is generated; a human only ever fills in values.
+  - **`detect outcomes --db` cross-checks** against the hits database and
+    reports answers for a `run_id` that is not among the hits, and hits with
+    no row at all. The ledger deliberately does **not** attempt this: it has
+    no hits database, and a first draft that conditioned on those counts was
+    conditioning on numbers that were always zero — a guard that guarded
+    nothing, which a mutation probe caught by breaking it without a single
+    test noticing.
+  - `--fail-on-miss` exits 1 on a recorded miss only. An unanswered sheet is
+    an absence of evidence, not the blue team failing, and the ledger is
+    where that absence belongs.
 - **`npm-shrinkwrap.json` is read, and the precedence column finally does
   its job.** The 443-entry shrinkwrap that the coverage fix taught the
   scanner to *report* is now parsed: 442 packages where the `package.json`

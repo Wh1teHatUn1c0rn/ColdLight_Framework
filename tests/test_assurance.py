@@ -1025,3 +1025,162 @@ def test_the_json_comparison_carries_the_earlier_ledger_provenance():
     assert data["previous_source"] == "last month"
     assert data["classes_compared"] == 1
     assert len(data["degraded"]) == 1
+# ---------------------------------------------------------------------------
+# The detection row: a constant until it read a file
+#
+# It was appended unconditionally as NOT ASSESSED without opening anything,
+# which is the same defect as the hard-coded ASSESSED this file's other new
+# section is about, pointing the other way. Both are rows that no evidence
+# could move.
+# ---------------------------------------------------------------------------
+
+def detection_sheet(tmp_path, *outcomes, name="detection"):
+    """An assess output directory holding one outcome sheet."""
+    import coldlight_detect as rd
+
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    hits = [{"run_id": f"r{i}", "hostname": "LT", "username": "u",
+             "vector": "usb", "timestamp_utc": "2026-11-20T09:14:02Z"}
+            for i in range(1, len(outcomes) + 1)]
+    data = rd.outcome_skeleton(hits)
+    for row, outcome in zip(data["rows"], outcomes):
+        row["outcome"] = outcome
+    (out / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+    return out
+
+
+def test_with_no_outcome_sheet_detection_is_still_not_assessed(tmp_path):
+    entry = entry_for(asr.build_ledger(artifacts(tmp_path)), "detection")
+    assert entry.status == asr.STATUS_NOT_ASSESSED
+    assert "no detection validation was performed" in entry.reason
+
+
+def test_emitted_rules_alone_are_still_not_coverage(tmp_path):
+    """The module's founding rule: shipping a Sigma rule says nothing about
+    whether anyone would have noticed."""
+    out = tmp_path / "out"
+    (out / "sigma").mkdir(parents=True)
+    entry = entry_for(asr.build_ledger(out), "detection")
+    assert entry.status == asr.STATUS_NOT_ASSESSED
+    assert "detect validate" in entry.reason
+
+
+def test_a_sheet_nobody_filled_in_is_not_coverage(tmp_path):
+    """The file most likely to exist, because generating it is the easy
+    half. Counting it would make this row mean "somebody ran a command"
+    instead of "somebody looked"."""
+    entry = entry_for(
+        asr.build_ledger(detection_sheet(tmp_path, None, None, None)),
+        "detection")
+    assert entry.status == asr.STATUS_NOT_ASSESSED
+    assert entry.checked == 0
+    assert entry.total == 3
+    assert "no outcome has been recorded" in entry.reason
+
+
+def test_a_fully_answered_sheet_assesses_the_class(tmp_path):
+    entry = entry_for(
+        asr.build_ledger(detection_sheet(
+            tmp_path, "alerted", "logged", "no_telemetry", "alerted")),
+        "detection")
+    assert entry.status == asr.STATUS_ASSESSED
+    assert entry.checked == 4 and entry.total == 4
+
+
+def test_the_findings_are_the_misses_not_the_hits(tmp_path):
+    """For every other class a finding is something wrong with the thing
+    assessed. For this one it is something wrong with the watching."""
+    entry = entry_for(
+        asr.build_ledger(detection_sheet(
+            tmp_path, "alerted", "logged", "no_telemetry", "alerted")),
+        "detection")
+    assert entry.findings == 2
+
+
+def test_a_half_answered_sheet_is_partial(tmp_path):
+    entry = entry_for(
+        asr.build_ledger(detection_sheet(
+            tmp_path, "alerted", "logged", None, None)), "detection")
+    assert entry.status == asr.STATUS_PARTIAL
+    assert entry.checked == 2 and entry.total == 4
+    assert "have not been checked in the SIEM" in entry.reason
+
+
+def test_an_unreadable_sheet_is_failed_not_unassessed(tmp_path):
+    """Someone tried and the artifact is unusable. That is a different
+    sentence from nobody having validated anything, and a different one
+    again from a pass."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "detection.json").write_text('{"artifact": "something else"}',
+                                        encoding="utf-8")
+    entry = entry_for(asr.build_ledger(out), "detection")
+    assert entry.status == asr.STATUS_FAILED
+    assert "could not be read" in entry.reason
+
+
+def test_a_typo_in_one_outcome_fails_the_row_rather_than_being_guessed(
+        tmp_path):
+    entry = entry_for(
+        asr.build_ledger(detection_sheet(tmp_path, "alerted", "detected")),
+        "detection")
+    assert entry.status == asr.STATUS_FAILED
+    assert "not one of" in entry.reason
+
+
+def test_the_ledger_judges_the_rows_it_has_and_claims_no_more(tmp_path):
+    """Answers for every row the sheet HAS is all this row can speak to.
+    Whether the sheet covers every hit that happened needs the hits
+    database, which the ledger does not have -- so that cross-check lives
+    in `detect outcomes --db`, and the ledger does not pretend to it.
+
+    An earlier draft had the ledger condition on orphaned/unrecorded counts
+    that it could never populate, which a probe caught by breaking the
+    condition without a single test noticing."""
+    import coldlight_detect as rd
+
+    out = tmp_path / "out"
+    out.mkdir()
+    data = rd.outcome_skeleton([{"run_id": "r1", "vector": "usb",
+                                 "timestamp_utc": "2026-11-20T09:14:02Z"}])
+    data["rows"][0]["outcome"] = "alerted"
+    data["rows"].append({"run_id": "r2", "outcome": "alerted"})
+    (out / "detection.json").write_text(json.dumps(data), encoding="utf-8")
+    entry = entry_for(asr.build_ledger(out), "detection")
+    assert entry.status == asr.STATUS_ASSESSED
+    assert entry.checked == 2
+
+
+def test_the_detection_stage_name_matches_a_real_stage():
+    """STAGE_NAMES gained a detection entry, and a wrong spelling degrades
+    silently into "nobody ran it" -- which is exactly the bug this row had
+    for its whole life."""
+    import coldlight_assess as ra
+
+    assert asr.STAGE_NAMES["detection"] in {n for n, _e, _f in ra.STAGES}
+
+
+def test_a_failed_detection_stage_is_not_reported_as_one_nobody_ran(tmp_path):
+    entry = entry_for(failed_stage_ledger(
+        tmp_path, asr.STAGE_NAMES["detection"], "sigma dir unwritable"),
+        "detection")
+    assert entry.status == asr.STATUS_FAILED
+    assert "sigma dir unwritable" in entry.reason
+
+
+def test_a_detection_row_can_now_reach_every_status(tmp_path):
+    """The point of the whole change. For its whole life this row was a
+    constant, and a class no evidence can move is not cautious -- it is
+    unfalsifiable."""
+    seen = {
+        entry_for(asr.build_ledger(artifacts(tmp_path)), "detection").status,
+        entry_for(asr.build_ledger(
+            detection_sheet(tmp_path, None)), "detection").status,
+        entry_for(asr.build_ledger(
+            detection_sheet(tmp_path, "alerted", None)), "detection").status,
+        entry_for(asr.build_ledger(
+            detection_sheet(tmp_path, "alerted")), "detection").status,
+    }
+    assert seen == {asr.STATUS_NOT_ASSESSED, asr.STATUS_PARTIAL,
+                    asr.STATUS_ASSESSED}

@@ -892,7 +892,43 @@ def stage_detect(profile: Profile, out_dir: Path) -> StageResult:
     checklist.write_text(rd.checklist_markdown(None), encoding="utf-8")
     result.artifacts.append(str(checklist))
 
-    result.summary = (f"{len(rules)} Sigma rules, ATT&CK layer, checklist")
+    # The per-hit worksheet and the sheet its answers go into. Only written
+    # when there are hits to ask about: an empty sheet would report "no hits
+    # to check", which is true but less useful than the ledger's standing
+    # pointer at `detect validate`.
+    #
+    # Writing the sheet establishes nothing by itself. Every row lands
+    # unanswered, and the ledger reads an all-unanswered sheet as NOT
+    # ASSESSED, so this hands the blue team something to answer rather than
+    # manufacturing coverage by existing.
+    hits: list[dict] = []
+    unreadable = ""
+    if profile.awareness_db and Path(profile.awareness_db).is_file():
+        try:
+            import coldlight_report as rr
+
+            conn = rr.connect(profile.awareness_db)
+            hits = [h for h in rr.all_hits(conn) if not h.get("excluded")]
+        except Exception as exc:  # noqa: BLE001 - never fail the stage on this
+            # Said in the summary rather than swallowed. The ledger will
+            # report the class NOT ASSESSED either way, but a reader
+            # deserves to know the sheet is missing because the hits could
+            # not be read, not because nobody asked for one.
+            unreadable = f"; hits unreadable for the outcome sheet ({exc})"
+            hits = []
+
+    if hits:
+        worksheet = out_dir / "detection_worksheet.md"
+        worksheet.write_text(rd.validation_worksheet(hits, None),
+                             encoding="utf-8")
+        sheet = out_dir / "detection.json"
+        _write_json(sheet, rd.outcome_skeleton(hits, None))
+        result.artifacts.extend([str(worksheet), str(sheet)])
+
+    result.summary = (f"{len(rules)} Sigma rules, ATT&CK layer, checklist"
+                      + (f", outcome sheet for {len(hits)} hit(s) to fill in"
+                         if hits else "")
+                      + unreadable)
     result.gate_tripped = False
     return result
 

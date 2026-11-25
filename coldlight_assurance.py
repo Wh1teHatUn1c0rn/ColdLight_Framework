@@ -156,6 +156,7 @@ STAGE_NAMES = {
     "email_auth": "email posture",
     "awareness": "awareness",
     "ioc": "indicators",
+    "detection": "detection artifacts",
 }
 
 EXTERNAL_REASON = "requires a separate assessment; outside this tool's scope"
@@ -615,14 +616,87 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
             reason="no awareness campaign results were supplied"))
 
     # ---- detection coverage ---------------------------------------------
-    # Emitting rules is not coverage. Only recorded outcomes would be.
+    # Emitting rules is not coverage. Only recorded outcomes are, and until
+    # this read a file there was no way for any to count: the row was
+    # appended unconditionally as NOT ASSESSED, which is the same defect as
+    # the hard-coded ASSESSED the dependency row carried, pointing the other
+    # way. A class no evidence can move is not a cautious class, it is an
+    # unfalsifiable one.
+    #
+    # The findings here are the MISSES, not the hits. For every other class a
+    # finding is something wrong with the thing assessed; for this one it is
+    # something wrong with the watching. The worksheet has always said so:
+    # "Every row that is not 'alerted' is a detection-engineering backlog
+    # item. That list is the real deliverable."
     emitted = (directory / "sigma").is_dir()
-    ledger.entries.append(_entry(
-        "detection", STATUS_NOT_ASSESSED,
-        reason=("Sigma rules were emitted but no detection outcomes were "
-                "recorded; run `coldlight detect validate` and record the result"
-                if emitted else
-                "no detection validation was performed")))
+    outcome_files = sorted(directory.glob("detection*.json"))
+    if outcome_files:
+        import coldlight_detect as rd
+
+        total = answered = missed = 0
+        broken: list[str] = []
+        for path in outcome_files:
+            try:
+                summary = rd.summarise_outcomes(rd.load_outcomes(path))
+            except rd.DetectError as exc:
+                broken.append(f"{path.name}: {exc}")
+                continue
+            total += summary.total
+            answered += summary.answered
+            missed += summary.missed
+
+        if broken:
+            # A file that cannot be read is not an absence of validation and
+            # not a pass. FAILED says someone tried and the artifact is
+            # unusable, which is the sentence the reader needs.
+            ledger.entries.append(_entry(
+                "detection", STATUS_FAILED, checked=0, total=total or None,
+                reason="a detection outcomes file could not be read: "
+                       + "; ".join(broken[:2])))
+        elif not answered:
+            # The file most likely to exist, because generating it is the
+            # easy half. Counting it as coverage would make this row mean
+            # "somebody ran a command" instead of "somebody looked".
+            ledger.entries.append(_entry(
+                "detection", STATUS_NOT_ASSESSED, checked=0,
+                total=total or None,
+                reason=(f"a validation worksheet for {total} hit(s) exists "
+                        f"but no outcome has been recorded in it, so nothing "
+                        f"is established about detection either way"
+                        if total else
+                        "the validation worksheet carries no hits to check")))
+        else:
+            # Whether every RECORDED row was answered is all this can
+            # judge. Whether the sheet covers every hit that happened needs
+            # the hits database, which this does not have and should not
+            # open -- `detect outcomes --db` does that cross-check, and a
+            # condition here on numbers that are always zero would read as a
+            # guard while guarding nothing.
+            reason = ""
+            if answered < total:
+                reason = (f"{total - answered} of {total} hit(s) have not "
+                          f"been checked in the SIEM yet")
+            ledger.entries.append(_entry(
+                "detection",
+                STATUS_ASSESSED if answered >= total else STATUS_PARTIAL,
+                findings=missed, checked=answered, total=total,
+                reason=reason))
+    else:
+        status = _stage_status(manifest, STAGE_NAMES["detection"])
+        if status == "failed":
+            ledger.entries.append(_entry(
+                "detection", STATUS_FAILED,
+                reason=_stage_error(manifest, STAGE_NAMES["detection"])
+                or "the stage did not complete"))
+        else:
+            ledger.entries.append(_entry(
+                "detection", STATUS_NOT_ASSESSED,
+                reason=("Sigma rules were emitted but no detection outcomes "
+                        "were recorded; run `coldlight detect validate "
+                        "--json detection.json`, record the outcome of each "
+                        "hit, and re-run this"
+                        if emitted else
+                        "no detection validation was performed")))
 
     # ---- known-tool indicators -------------------------------------------
     # The interesting status here is PARTIAL, and it is the common one. A pack

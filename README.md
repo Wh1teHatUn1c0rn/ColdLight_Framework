@@ -514,7 +514,7 @@ ASSURANCE LEDGER — what was assessed, and what nobody looked at
   AI model runtime behaviour           ASSESSED             4  5/6
   Email authentication                 ASSESSED             3  1/1
   Human susceptibility                 NOT ASSESSED         -  —
-  Detection and response coverage      NOT ASSESSED         -  —
+  Detection and response coverage      PARTIAL              2  2/4
 
   Known-tool indicators on disk        NOT ASSESSED         -  —
 
@@ -543,10 +543,17 @@ with "requires a separate assessment", because the reader needs the shape of
 the whole problem, not just our slice.
 
 **2. Emitting Sigma rules is not detection coverage.** Shipping a rule says
-nothing about whether anyone would have *noticed*. Detection reports NOT
-ASSESSED — pointing at `detect validate` — even when the rules were written.
-A tool that counted its own deliverables as coverage would be grading its own
-homework.
+nothing about whether anyone would have *noticed*. With rules written but no
+outcome recorded, detection reports NOT ASSESSED and points at
+`detect validate`. A tool that counted its own deliverables as coverage would
+be grading its own homework.
+
+Only a **recorded outcome** moves that row: `detect validate --json` writes a
+sheet with one row per hit and every answer blank, and the ledger counts it
+once a human has been to the SIEM and filled it in. A sheet that exists but is
+unanswered stays NOT ASSESSED — generating it is the easy half, and counting
+it would make the row mean "somebody ran a command" instead of "somebody
+looked".
 
 **3. It declares ColdLight' own blind spots.** The code scan reads the working
 tree, so "secrets in version history" is listed as a class we could cover but
@@ -1676,7 +1683,9 @@ python coldlight.py detect map                              # what this exercise
 python coldlight.py detect rules --out sigma/ --config campaign.toml
 python coldlight.py detect navigator --out attack_layer.json
 python coldlight.py detect checklist --config campaign.toml --out checklist.md
-python coldlight.py detect validate --db hits.db --out worksheet.md
+python coldlight.py detect validate --db hits.db --out worksheet.md \
+                                    --json detection.json
+python coldlight.py detect outcomes detection.json --db hits.db
 ```
 
 ### What it maps to
@@ -1713,7 +1722,8 @@ and separate test activity from real activity.
 which host, which user and which second each run happened — precisely the pivot
 a defender needs. It emits a per-hit worksheet with a ±5-minute SIEM search
 window and vector-specific things to look for, and asks for one of three
-outcomes per hit:
+outcomes per hit — and `--json` writes those same hits as a sheet to record
+the answers in, which `detect outcomes` and the assurance ledger both read:
 
 | Outcome | Meaning | Action |
 |---------|---------|--------|
@@ -1872,8 +1882,10 @@ Appendix B is assembled from the modules themselves, not boilerplate:
 - Indicator matches that were **not** established as findings: the ones
   awaiting corroboration, and the ones whose indicator the pack no longer
   vouches for.
-- Whether anyone *detected* the awareness activity — unmeasured unless you ran
-  `detect validate`.
+- Whether anyone *detected* the awareness activity — unmeasured unless you
+  ran `detect validate --json` **and** recorded an outcome for each hit. The
+  worksheet existing is not the measurement; the assurance ledger reports an
+  unanswered sheet as NOT ASSESSED, with the number of hits nobody checked.
 
 ### Other properties worth knowing
 

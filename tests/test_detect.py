@@ -481,3 +481,235 @@ def test_shift_handles_offsets_and_bad_input():
     assert rd._shift("2026-11-17T14:30:00+00:00", -30) == "2026-11-17T14:00:00Z"
     assert rd._shift("", 5) == ""
     assert rd._shift("garbage", 5) == ""
+# ---------------------------------------------------------------------------
+# Recording an outcome: the half this module did not have
+#
+# coldlight_detect was write-only. It had no load, read or parse function of
+# any kind, and the assurance ledger's detection row was appended
+# unconditionally as NOT ASSESSED without opening a file -- the same defect
+# as the hard-coded ASSESSED the dependency row carried, pointing the other
+# way. A class no evidence can move is not cautious, it is unfalsifiable.
+#
+# Most of what follows guards the two ways this can lie: counting a sheet
+# nobody filled in as coverage, and guessing at an answer it does not
+# recognise.
+# ---------------------------------------------------------------------------
+
+def hit(run_id="r1", vector="usb", **extra):
+    base = {"run_id": run_id, "hostname": "LT-01", "username": "u",
+            "os": "Windows 11", "vector": vector,
+            "timestamp_utc": "2026-11-20T09:14:02Z"}
+    base.update(extra)
+    return base
+
+
+def sheet_for(*outcomes, hits=None):
+    """A skeleton with the given outcomes filled in, in order."""
+    hits = hits or [hit(f"r{i}") for i in range(1, len(outcomes) + 1)]
+    data = rd.outcome_skeleton(hits)
+    for row, outcome in zip(data["rows"], outcomes):
+        row["outcome"] = outcome
+    return data, hits
+
+
+# ---- the skeleton --------------------------------------------------------
+
+def test_the_skeleton_leaves_every_outcome_blank():
+    """Generating the sheet must establish nothing. It is the file most
+    likely to exist, because generating it is the easy half."""
+    data = rd.outcome_skeleton([hit("r1"), hit("r2")])
+    assert [row["outcome"] for row in data["rows"]] == [None, None]
+    assert rd.summarise_outcomes(data).answered == 0
+
+
+def test_the_skeleton_is_keyed_on_run_id():
+    """run_id is already the hits table's PRIMARY KEY and already how hits
+    are de-duplicated, so an answer survives new hits arriving, the export
+    being re-ordered, and the sheet being regenerated."""
+    data = rd.outcome_skeleton([hit("abc"), hit("def")])
+    assert [row["run_id"] for row in data["rows"]] == ["abc", "def"]
+
+
+def test_a_hit_with_no_run_id_gets_no_row():
+    """There would be nothing to attach an answer to, and such a row would
+    read as unanswered forever. The hit is then reported as unrecorded."""
+    data = rd.outcome_skeleton([hit("r1"), hit("")])
+    assert len(data["rows"]) == 1
+
+
+def test_the_skeleton_carries_what_the_filler_needs():
+    """Whoever fills this in should not have to find this module to know
+    what the three words are, or which hit a row is."""
+    data = rd.outcome_skeleton([hit("r1")])
+    row = data["rows"][0]
+    assert row["hostname"] and row["when_utc"] and row["look_for"]
+    assert row["search_window"][0] and row["search_window"][1]
+    for answer in rd.ANSWERS:
+        assert answer in data["how_to_fill"]
+    assert "null is not an answer" in data["how_to_fill"]
+
+
+def test_the_three_answers_are_the_worksheets_own():
+    """Not a new vocabulary. The markdown worksheet has always said: "mark
+    the earliest layer that saw it: alerted / logged, not alerted / no
+    telemetry"."""
+    text = rd.validation_worksheet([hit("r1")])
+    for answer in ("alerted", "logged", "telemetry"):
+        assert answer in text
+    assert rd.ANSWERS == ("alerted", "logged", "no_telemetry")
+
+
+def test_only_alerted_is_not_a_finding():
+    """The worksheet states the rule in its closing line: "Every row that is
+    not 'alerted' is a detection-engineering backlog item"."""
+    assert rd.OUTCOME_ALERTED not in rd.MISSES
+    assert set(rd.MISSES) == set(rd.ANSWERS) - {rd.OUTCOME_ALERTED}
+
+
+# ---- counting -------------------------------------------------------------
+
+def test_a_recorded_miss_is_a_finding():
+    data, hits = sheet_for("alerted", "logged", "no_telemetry", "alerted")
+    summary = rd.summarise_outcomes(data, hits)
+    assert summary.total == 4
+    assert summary.answered == 4
+    assert summary.alerted == 2
+    assert summary.missed == 2
+    assert summary.unanswered == 0
+
+
+def test_an_unanswered_row_is_not_an_answer():
+    """The single most important property here. Unanswered is the absence of
+    an answer, not a fourth kind of answer, and it must never read as
+    either detected or missed."""
+    data, hits = sheet_for("alerted", None, None, None)
+    summary = rd.summarise_outcomes(data, hits)
+    assert summary.answered == 1
+    assert summary.unanswered == 3
+    assert summary.missed == 0
+    assert summary.alerted == 1
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "])
+def test_every_way_of_leaving_a_row_blank_counts_as_unanswered(blank):
+    data, hits = sheet_for(blank)
+    assert rd.summarise_outcomes(data, hits).unanswered == 1
+
+
+@pytest.mark.parametrize("written,means", [
+    ("alerted", "alerted"), ("Alerted", "alerted"), ("ALERTED", "alerted"),
+    (" alerted ", "alerted"), ("logged", "logged"), ("LOGGED", "logged"),
+    ("no_telemetry", "no_telemetry"), ("no telemetry", "no_telemetry"),
+    ("no-telemetry", "no_telemetry"), ("No Telemetry", "no_telemetry"),
+])
+def test_spelling_is_forgiven(written, means):
+    """A human types this into a JSON file. Case, spaces and hyphens are
+    not meaning."""
+    data, hits = sheet_for(written)
+    assert rd.summarise_outcomes(data, hits).counts == {means: 1}
+
+
+@pytest.mark.parametrize("wrong", [
+    "detected", "yes", "no", "missed", "alerted!", "partial", "unknown",
+    True, False, 0, 1, [], {}, 3.5,
+])
+def test_an_answer_this_version_does_not_know_is_refused(wrong):
+    """Both ways of being lenient are wrong. Reading "detected" as alerted
+    invents coverage nobody demonstrated; reading it as unanswered throws
+    away work somebody did. A typo is the operator's to fix, and the error
+    names the three words that are accepted."""
+    data, hits = sheet_for(wrong)
+    with pytest.raises(rd.DetectError) as exc:
+        rd.summarise_outcomes(data, hits)
+    for answer in rd.ANSWERS:
+        assert answer in str(exc.value)
+
+
+def test_a_row_that_is_not_an_object_is_refused():
+    with pytest.raises(rd.DetectError):
+        rd.summarise_outcomes({"rows": ["alerted"]})
+
+
+# ---- cross-checking against the hits -------------------------------------
+
+def test_an_answer_about_a_hit_that_is_not_here_is_reported():
+    """An answer about a hit not in the set says nothing about the ones that
+    are -- the same discipline as the ledger comparison's uncomparable
+    classes."""
+    data, _ = sheet_for("alerted", hits=[hit("gone")])
+    summary = rd.summarise_outcomes(data, [hit("here")])
+    assert summary.orphaned == ["gone"]
+    assert summary.unrecorded == ["here"]
+
+
+def test_a_hit_with_no_row_at_all_is_reported():
+    data, _ = sheet_for("alerted", hits=[hit("r1")])
+    summary = rd.summarise_outcomes(data, [hit("r1"), hit("r2")])
+    assert summary.unrecorded == ["r2"]
+    assert summary.orphaned == []
+
+
+def test_without_the_hits_no_cross_check_is_claimed():
+    """Called with no hit set, the summary must not pretend every row
+    matched something."""
+    data, _ = sheet_for("alerted")
+    summary = rd.summarise_outcomes(data)
+    assert summary.orphaned == [] and summary.unrecorded == []
+
+
+# ---- the loader ----------------------------------------------------------
+
+def test_a_file_that_is_not_an_outcome_sheet_is_refused(tmp_path):
+    """The quiet failure: some other JSON passed here parses, yields no
+    rows, and would report that nothing needed detecting."""
+    path = tmp_path / "other.json"
+    path.write_text(json.dumps({"findings": [], "packages_checked": 3}),
+                    encoding="utf-8")
+    with pytest.raises(rd.DetectError) as exc:
+        rd.load_outcomes(path)
+    assert "not a detection outcomes file" in str(exc.value)
+
+
+def test_a_sheet_with_no_rows_list_is_refused(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"artifact": rd.OUTCOMES_ARTIFACT}),
+                    encoding="utf-8")
+    with pytest.raises(rd.DetectError):
+        rd.load_outcomes(path)
+
+
+def test_unparseable_json_is_refused(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(rd.DetectError):
+        rd.load_outcomes(path)
+
+
+def test_a_missing_file_is_refused(tmp_path):
+    with pytest.raises(rd.DetectError):
+        rd.load_outcomes(tmp_path / "nope.json")
+
+
+def test_what_this_module_writes_is_what_its_loader_accepts(tmp_path):
+    """The round trip, or the loop is unusable the first time anyone runs
+    it."""
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(rd.outcome_skeleton([hit("r1"), hit("r2")])),
+                    encoding="utf-8")
+    assert rd.summarise_outcomes(rd.load_outcomes(path)).total == 2
+
+
+# ---- the report ----------------------------------------------------------
+
+def test_the_report_never_claims_a_clean_result_from_an_empty_sheet():
+    data, hits = sheet_for(None, None)
+    text = rd.outcome_report(rd.summarise_outcomes(data, hits))
+    assert "establishes nothing about detection either way" in text
+    assert "unanswered is not a clean result" in text
+
+
+def test_the_report_quotes_its_denominator():
+    data, hits = sheet_for("alerted", "logged", None)
+    text = rd.outcome_report(rd.summarise_outcomes(data, hits))
+    assert "1 of 2 validated hit(s) would not have reached a human" in text
+    assert "NOT yet checked       : 1" in text

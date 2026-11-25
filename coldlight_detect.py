@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 # Sigma rule metadata. Pinned so regenerating rules doesn't churn their
 # identity -- Sigma consumers key on `id`.
@@ -821,6 +822,241 @@ def validation_worksheet(hits: list[dict], cfg=None) -> str:
                "backlog item. That list is the real deliverable.")
     out.append("")
 
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Recording what the blue team found -- the half that was missing
+# ---------------------------------------------------------------------------
+#
+# This module emitted a worksheet and could not read one. Every function in
+# it wrote; none read. The assurance ledger's detection row was appended
+# unconditionally as NOT ASSESSED without opening a file, so no amount of
+# validation work could move it -- the inverse of the hard-coded ASSESSED
+# that the dependency row carried until it was fixed.
+#
+# The vocabulary is the worksheet's own, not a new one: "mark the earliest
+# layer that saw it: alerted / logged, not alerted / no telemetry".
+
+OUTCOME_ALERTED = "alerted"
+OUTCOME_LOGGED = "logged"
+OUTCOME_NO_TELEMETRY = "no_telemetry"
+
+# The three answers a row can carry. A row with none of them is UNANSWERED,
+# which is not a fourth answer -- it is the absence of one, and the whole
+# reason this file is worth reading is that the two must never collapse.
+ANSWERS: tuple[str, ...] = (OUTCOME_ALERTED, OUTCOME_LOGGED,
+                            OUTCOME_NO_TELEMETRY)
+
+# What each answer means to a reader, carried into the skeleton so whoever
+# fills it in does not have to find this module to know what to type.
+ANSWER_HELP: dict[str, str] = {
+    OUTCOME_ALERTED: "somebody was told -- an alert fired and reached a human",
+    OUTCOME_LOGGED: "the telemetry exists but no alert fired",
+    OUTCOME_NO_TELEMETRY: "nothing recorded it at all",
+}
+
+# Only `alerted` is not a finding. The worksheet has always said so in its
+# closing line: "Every row that is not 'alerted' is a detection-engineering
+# backlog item. That list is the real deliverable."
+MISSES: tuple[str, ...] = (OUTCOME_LOGGED, OUTCOME_NO_TELEMETRY)
+
+OUTCOMES_ARTIFACT = "coldlight detection outcomes"
+
+
+class DetectError(ValueError):
+    """An outcomes file could not be read, or does not say what it claims."""
+
+
+def outcome_skeleton(hits: list[dict], cfg=None) -> dict:
+    """A machine-readable worksheet: one row per hit, every answer blank.
+
+    The markdown worksheet stays what a defender reads. This is what they
+    record into, and the two are separate on purpose: parsing a markdown
+    file a human has edited freely is the fragile path, and a mis-parse here
+    would either invent detection coverage that nobody demonstrated or
+    discard work somebody actually did. Neither is acceptable for the one
+    artifact whose whole job is answering "would we have noticed?", so the
+    structure is generated and the human only ever fills in values.
+
+    Keyed on run_id, which is already the hits table's PRIMARY KEY and
+    already how hits are de-duplicated. An answer therefore survives new
+    hits arriving, the export being re-ordered, and the file being
+    regenerated.
+    """
+    rows = []
+    for hit in hits:
+        run_id = str(hit.get("run_id") or "").strip()
+        if not run_id:
+            # Without a key there is nothing to attach an answer to, and a
+            # row that cannot be matched back would read as unanswered
+            # forever. Dropped loudly in the summary instead of silently.
+            continue
+        vector = (hit.get("vector") or "usb").lower()
+        coverage = VECTORS.get(vector)
+        timestamp = hit.get("timestamp_utc") or hit.get("received_utc") or ""
+        rows.append({
+            "run_id": run_id,
+            "when_utc": timestamp,
+            "hostname": hit.get("hostname") or "",
+            "username": hit.get("username") or "",
+            "vector": vector,
+            "techniques": ([t.technique_id for t in coverage.techniques]
+                           if coverage else []),
+            "search_window": [_shift(timestamp, -WINDOW_MINUTES),
+                              _shift(timestamp, WINDOW_MINUTES)],
+            "look_for": hit_search_hints(hit),
+            # The one field to fill in. null means nobody has answered yet.
+            "outcome": None,
+            "notes": "",
+        })
+    return {
+        "artifact": OUTCOMES_ARTIFACT,
+        "engagement_id": (getattr(cfg, "engagement_id", "") if cfg else ""),
+        "generated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+        "how_to_fill": (
+            'For each row, search the window in your SIEM and set "outcome" '
+            'to one of: ' + ", ".join(f'"{a}" ({ANSWER_HELP[a]})'
+                                      for a in ANSWERS)
+            + '. Leave it null if you have not checked yet -- null is not an '
+              'answer, and a row left null keeps this class off ASSESSED '
+              'rather than counting as clean.'),
+        "rows": rows,
+    }
+
+
+@dataclass
+class OutcomeSummary:
+    """What a filled-in outcomes file says, and what it leaves open."""
+    total: int = 0
+    counts: dict[str, int] = field(default_factory=dict)
+    unanswered: int = 0
+    # run_ids carrying an answer that match no hit in the set compared
+    # against. Reported rather than dropped: an answer about a hit that is
+    # not here is not an answer about one that is.
+    orphaned: list[str] = field(default_factory=list)
+    # hits in the set with no row at all in the file
+    unrecorded: list[str] = field(default_factory=list)
+
+    @property
+    def answered(self) -> int:
+        return sum(self.counts.get(a, 0) for a in ANSWERS)
+
+    @property
+    def missed(self) -> int:
+        """Rows that are not `alerted`: the detection-engineering backlog."""
+        return sum(self.counts.get(a, 0) for a in MISSES)
+
+    @property
+    def alerted(self) -> int:
+        return self.counts.get(OUTCOME_ALERTED, 0)
+
+    def to_dict(self) -> dict:
+        return {"total": self.total, "answered": self.answered,
+                "unanswered": self.unanswered, "alerted": self.alerted,
+                "missed": self.missed, "counts": dict(self.counts),
+                "orphaned": list(self.orphaned),
+                "unrecorded": list(self.unrecorded)}
+
+
+def load_outcomes(path: str | Path) -> dict:
+    """Read an outcomes file, and refuse anything that is not one.
+
+    Validated on the `artifact` field rather than trusted. The quiet failure
+    this guards is the same one the ledger comparison guards: some other JSON
+    passed here by mistake parses, yields no rows, and would report that
+    nothing was detected -- or, worse, that nothing needed to be.
+    """
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DetectError(f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise DetectError(f"{path}: expected a JSON object")
+    if data.get("artifact") != OUTCOMES_ARTIFACT:
+        raise DetectError(
+            f"{path}: not a detection outcomes file -- its \"artifact\" "
+            f"field says {data.get('artifact')!r}, expected "
+            f"{OUTCOMES_ARTIFACT!r}. Write one with "
+            f"`coldlight detect validate --json OUTCOMES.json`.")
+    if not isinstance(data.get("rows"), list):
+        raise DetectError(f"{path}: an outcomes file with no \"rows\" list")
+    return data
+
+
+def summarise_outcomes(data: dict, hits: list[dict] | None = None
+                       ) -> OutcomeSummary:
+    """Count what a filled-in outcomes file establishes.
+
+    An unrecognised answer raises rather than being read as unanswered. Both
+    ways of being lenient are wrong here: treating "detected" as `alerted`
+    invents coverage nobody demonstrated, and treating it as unanswered
+    discards work somebody did. A typo is the operator's to fix, and the
+    error names the three words that are accepted.
+    """
+    summary = OutcomeSummary()
+    seen: set[str] = set()
+    for index, row in enumerate(data.get("rows") or [], start=1):
+        if not isinstance(row, dict):
+            raise DetectError(f"row {index}: expected an object")
+        run_id = str(row.get("run_id") or "").strip()
+        summary.total += 1
+        if run_id:
+            seen.add(run_id)
+        outcome = row.get("outcome")
+        if outcome is None or (isinstance(outcome, str) and not outcome.strip()):
+            summary.unanswered += 1
+            continue
+        if not isinstance(outcome, str):
+            raise DetectError(
+                f"row {index} ({run_id or 'no run_id'}): outcome "
+                f"{outcome!r} is not one of {', '.join(ANSWERS)}")
+        key = outcome.strip().lower().replace(" ", "_").replace("-", "_")
+        if key not in ANSWERS:
+            raise DetectError(
+                f"row {index} ({run_id or 'no run_id'}): outcome "
+                f"{outcome!r} is not one of {', '.join(ANSWERS)}")
+        summary.counts[key] = summary.counts.get(key, 0) + 1
+
+    if hits is not None:
+        live = {str(h.get("run_id") or "").strip() for h in hits}
+        live.discard("")
+        summary.orphaned = sorted(seen - live)
+        summary.unrecorded = sorted(live - seen)
+    return summary
+
+
+def outcome_report(summary: OutcomeSummary) -> str:
+    """The summary as text, with its denominator always attached."""
+    out: list[str] = []
+    out.append(f"hits in the worksheet : {summary.total}")
+    out.append(f"outcomes recorded     : {summary.answered}")
+    for answer in ANSWERS:
+        count = summary.counts.get(answer, 0)
+        if count:
+            out.append(f"  {answer:<14} {count:>4}  -- {ANSWER_HELP[answer]}")
+    if summary.unanswered:
+        out.append(f"NOT yet checked       : {summary.unanswered} "
+                   f"-- unanswered is not a clean result")
+    if summary.answered:
+        out.append("")
+        out.append(f"{summary.missed} of {summary.answered} validated hit(s) "
+                   f"would not have reached a human. Every row that is not "
+                   f"'alerted' is a detection-engineering backlog item.")
+    else:
+        out.append("")
+        out.append("No outcome has been recorded, so this establishes "
+                   "nothing about detection either way.")
+    if summary.orphaned:
+        out.append("")
+        out.append(f"!! {len(summary.orphaned)} recorded outcome(s) are for "
+                   f"a run_id not among the hits given, so they say nothing "
+                   f"about these: {', '.join(summary.orphaned[:5])}")
+    if summary.unrecorded:
+        out.append("")
+        out.append(f"!! {len(summary.unrecorded)} hit(s) have no row in the "
+                   f"worksheet at all: {', '.join(summary.unrecorded[:5])}")
     return "\n".join(out)
 
 

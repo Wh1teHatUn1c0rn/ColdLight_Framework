@@ -983,8 +983,56 @@ def cmd_detect_validate(args: argparse.Namespace) -> int:
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"Worksheet for {len(hits)} hit(s) written to {args.out}")
-    else:
+    elif not args.json:
         print(text)
+
+    if args.json:
+        # The markdown is what a defender reads; this is what they record
+        # into. Kept apart on purpose: parsing a markdown file a human has
+        # edited freely is the fragile path, and a mis-parse would either
+        # invent detection coverage nobody demonstrated or throw away work
+        # somebody did.
+        _write_json(args.json, rd.outcome_skeleton(hits, cfg))
+        print(f"Outcome sheet: {len(hits)} hit(s) to check. Fill in each "
+              f"\"outcome\" (alerted / logged / no_telemetry) and the "
+              f"assurance ledger will count it. Left unanswered, the "
+              f"detection class stays NOT ASSESSED.")
+    return 0
+
+
+def cmd_detect_outcomes(args: argparse.Namespace) -> int:
+    """Read a filled-in outcomes file and say what it establishes."""
+    import coldlight_detect as rd
+
+    hits = None
+    if args.db and Path(args.db).is_file():
+        import coldlight_report as rr
+
+        conn = rr.connect(args.db)
+        hits = rr.all_hits(conn)
+        if not args.include_excluded:
+            hits = [h for h in hits if not h.get("excluded")]
+
+    try:
+        summary = rd.summarise_outcomes(rd.load_outcomes(args.file), hits)
+    except rd.DetectError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    if args.format == "json":
+        import json
+
+        print(json.dumps(summary.to_dict(), indent=2))
+    else:
+        print(rd.outcome_report(summary))
+
+    # Exit 1 only on a recorded miss. An unanswered sheet is not a failure of
+    # the blue team, it is an absence of evidence -- and the assurance ledger
+    # is where that absence is meant to be visible, not an exit code here.
+    if args.fail_on_miss and summary.missed:
+        print(f"\nFAIL: {summary.missed} validated hit(s) would not have "
+              f"reached a human.")
+        return 1
     return 0
 
 
@@ -1884,7 +1932,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--include-excluded", action="store_true",
                        help="also include safe-listed hits")
     p_val.add_argument("--out", default=None, help="write here instead of stdout")
+    p_val.add_argument("--json", default=None, metavar="OUTCOMES.json",
+                       help="also write a machine-readable outcome sheet to "
+                            "fill in and feed back")
     p_val.set_defaults(func=cmd_detect_validate)
+
+    p_out = detect_sub.add_parser(
+        "outcomes",
+        help="read a filled-in outcome sheet: what detection was established")
+    p_out.add_argument("file", metavar="OUTCOMES.json",
+                       help="an outcome sheet from `detect validate --json`")
+    p_out.add_argument("--db", default="hits.db",
+                       help="cross-check against the hits in this database")
+    p_out.add_argument("--include-excluded", action="store_true",
+                       help="also count safe-listed hits when cross-checking")
+    p_out.add_argument("--format", default="text", choices=["text", "json"])
+    p_out.add_argument("--fail-on-miss", action="store_true",
+                       help="exit 1 if any validated hit would not have "
+                            "reached a human")
+    p_out.set_defaults(func=cmd_detect_outcomes)
 
     # --- VEX: tell downstream which findings actually apply ---------------
 

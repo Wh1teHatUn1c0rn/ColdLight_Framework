@@ -378,3 +378,119 @@ def test_no_comparison_key_when_no_baseline_was_given(tmp_path, capsys):
          "--json", str(out_path)], capsys)
     assert "comparison" not in json.loads(
         out_path.read_text(encoding="utf-8"))
+# ---------------------------------------------------------------------------
+# detect validate --json / detect outcomes: the detection loop's two ends
+# ---------------------------------------------------------------------------
+
+def hits_db(tmp_path, count=3):
+    """A real hits database, the way `report --ingest` would leave one."""
+    import json
+
+    import coldlight_report as rr
+
+    log = tmp_path / "hits.jsonl"
+    log.write_text("\n".join(json.dumps({
+        "run_id": f"r{i}", "engagement_id": "ENG-1", "hostname": f"LT-{i}",
+        "username": "u", "os": "Windows 11", "vector": "usb",
+        "timestamp_utc": "2026-11-20T09:14:02Z"}) for i in range(1, count + 1)),
+        encoding="utf-8")
+    db = tmp_path / "hits.db"
+    conn = rr.connect(str(db))
+    for line in log.read_text(encoding="utf-8").splitlines():
+        rr.insert_hit(conn, json.loads(line))
+    conn.commit()
+    return db
+
+
+def test_validate_json_writes_a_sheet_with_every_answer_blank(tmp_path,
+                                                              capsys):
+    import json
+
+    sheet = tmp_path / "detection.json"
+    code, out = run(["detect", "validate", "--db", str(hits_db(tmp_path)),
+                     "--json", str(sheet)], capsys)
+    assert code == 0
+    assert sheet.is_file(), out
+    data = json.loads(sheet.read_text(encoding="utf-8"))
+    assert [row["outcome"] for row in data["rows"]] == [None, None, None]
+    assert "NOT ASSESSED" in out
+
+
+def test_outcomes_reports_what_was_established(tmp_path, capsys):
+    import json
+
+    import coldlight_detect as rd
+
+    sheet = tmp_path / "detection.json"
+    run(["detect", "validate", "--db", str(hits_db(tmp_path)),
+         "--json", str(sheet)], capsys)
+    data = json.loads(sheet.read_text(encoding="utf-8"))
+    for row, outcome in zip(data["rows"], ["alerted", "logged", None]):
+        row["outcome"] = outcome
+    sheet.write_text(json.dumps(data), encoding="utf-8")
+
+    code, out = run(["detect", "outcomes", str(sheet),
+                     "--db", str(tmp_path / "hits.db")], capsys)
+    assert code == 0
+    assert "1 of 2 validated hit(s) would not have reached a human" in out
+    assert "NOT yet checked" in out
+    assert rd.OUTCOME_ALERTED in out
+
+
+def test_outcomes_fail_on_miss_exits_one(tmp_path, capsys):
+    import json
+
+    sheet = tmp_path / "detection.json"
+    run(["detect", "validate", "--db", str(hits_db(tmp_path, 2)),
+         "--json", str(sheet)], capsys)
+    data = json.loads(sheet.read_text(encoding="utf-8"))
+    data["rows"][0]["outcome"] = "alerted"
+    data["rows"][1]["outcome"] = "no_telemetry"
+    sheet.write_text(json.dumps(data), encoding="utf-8")
+
+    code, out = run(["detect", "outcomes", str(sheet), "--fail-on-miss"],
+                    capsys)
+    assert code == 1
+    assert "would not have reached a human" in out
+
+
+def test_outcomes_on_an_unanswered_sheet_does_not_fail(tmp_path, capsys):
+    """--fail-on-miss fires on a recorded miss, never on an absence of
+    evidence. An unchecked sheet is not the blue team failing, and the
+    assurance ledger is where that absence belongs."""
+    sheet = tmp_path / "detection.json"
+    run(["detect", "validate", "--db", str(hits_db(tmp_path, 2)),
+         "--json", str(sheet)], capsys)
+    code, out = run(["detect", "outcomes", str(sheet), "--fail-on-miss"],
+                    capsys)
+    assert code == 0
+    assert "establishes nothing about detection either way" in out
+
+
+def test_outcomes_on_a_file_that_is_not_a_sheet_exits_two(tmp_path, capsys):
+    """2 is "it could not be read". 1 is "it was read and detection
+    failed". A CI job must be able to tell those apart."""
+    wrong = tmp_path / "deps.json"
+    wrong.write_text('{"packages_checked": 12}', encoding="utf-8")
+    code, out = run(["detect", "outcomes", str(wrong), "--fail-on-miss"],
+                    capsys)
+    assert code == 2
+    assert "not a detection outcomes file" in out
+
+
+def test_outcomes_json_format_carries_the_counts(tmp_path, capsys):
+    import json
+
+    sheet = tmp_path / "detection.json"
+    run(["detect", "validate", "--db", str(hits_db(tmp_path, 2)),
+         "--json", str(sheet)], capsys)
+    data = json.loads(sheet.read_text(encoding="utf-8"))
+    data["rows"][0]["outcome"] = "alerted"
+    sheet.write_text(json.dumps(data), encoding="utf-8")
+
+    code, out = run(["detect", "outcomes", str(sheet), "--format", "json"],
+                    capsys)
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["answered"] == 1 and payload["unanswered"] == 1
+    assert payload["alerted"] == 1 and payload["missed"] == 0
