@@ -68,7 +68,12 @@ class CheckClass:
 CLASSES: tuple[CheckClass, ...] = (
     # ---- what ColdLight can do ---------------------------------------------
     CheckClass("dependencies", "Language dependencies", TIER_COVERED,
-               "components"),
+               "components",
+               note="The denominator counts components a manifest named, "
+                    "pinned or not. A dependency file in a format with no "
+                    "parser adds nothing to it -- how many packages it holds "
+                    "is unknown until something reads it -- so such a file "
+                    "is named in the reason instead of being counted."),
     CheckClass("sbom", "Bill of materials / OS packages", TIER_COVERED,
                "components"),
     CheckClass("source_code", "Source code (static analysis)", TIER_COVERED,
@@ -297,6 +302,67 @@ def _stage_error(manifest: dict, name: str) -> str:
     return ""
 
 
+@dataclass
+class _Coverage:
+    """What a set of scan artifacts says about its own completeness."""
+    findings: int = 0
+    checked: int = 0
+    not_checked: int = 0
+    reasons: list[str] = field(default_factory=list)
+    not_read: list[str] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        return (STATUS_PARTIAL if self.not_checked or self.not_read
+                else STATUS_ASSESSED)
+
+    @property
+    def reason(self) -> str:
+        parts: list[str] = []
+        if self.not_checked:
+            parts.append(f"{self.not_checked} component(s) could not be "
+                         f"mapped to vulnerability data: "
+                         + "; ".join(self.reasons[:3]))
+        if self.not_read:
+            parts.append(f"{len(self.not_read)} dependency file(s) were not "
+                         f"read -- no parser for the format: "
+                         + "; ".join(self.not_read[:3]))
+        return ". ".join(parts)
+
+
+def _coverage(paths) -> _Coverage:
+    """Read the completeness fields out of a set of scan artifacts.
+
+    One reader for both the dependency and the SBOM artifacts. This logic
+    first existed inline in the SBOM branch, and the dependency branch was
+    then written without it: that branch hard-coded ASSESSED and set its
+    total to the checked count, so a scan that read one of two manifests and
+    twelve of twenty declared packages reported full coverage of the surface.
+    A shared reader cannot be applied to one surface and forgotten on the
+    other, which is the only reason this is a function.
+    """
+    cov = _Coverage()
+    for path in paths:
+        data = _load(path)
+        cov.findings += len(data.get("findings") or [])
+        cov.checked += int(data.get("packages_checked", 0) or 0)
+        cov.not_checked += int(data.get("not_checked", 0) or 0)
+        for reason in (data.get("not_checked_reasons") or {}):
+            if reason not in cov.reasons:
+                cov.reasons.append(reason)
+        for item in (data.get("manifests_not_read") or []):
+            # Artifacts from an older run have no such key at all; one that
+            # does carries {"path": ..., "ecosystem": ...}. The file name is
+            # all the ledger needs -- the full path is in the scan's own
+            # report, and a ledger row has one line to say this in.
+            if not isinstance(item, dict):
+                continue
+            name = Path(str(item.get("path") or "")).name
+            if name and name not in cov.not_read:
+                cov.not_read.append(name)
+    return cov
+
+
 def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
     """Derive the ledger from an assessment output directory.
 
@@ -320,14 +386,11 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
     # ---- language dependencies ------------------------------------------
     deps_files = sorted(directory.glob("deps*.json"))
     if deps_files:
-        findings = checked = 0
-        for path in deps_files:
-            data = _load(path)
-            findings += len(data.get("findings") or [])
-            checked += int(data.get("packages_checked", 0) or 0)
+        cov = _coverage(deps_files)
         ledger.entries.append(_entry(
-            "dependencies", STATUS_ASSESSED, findings=findings,
-            checked=checked, total=checked))
+            "dependencies", cov.status, findings=cov.findings,
+            checked=cov.checked, total=cov.checked + cov.not_checked,
+            reason=cov.reason))
     else:
         status = _stage_status(manifest, STAGE_NAMES["dependencies"])
         if status == "failed":
@@ -343,23 +406,10 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
     # ---- SBOM / OS packages ---------------------------------------------
     sbom_files = sorted(directory.glob("sbom*.json"))
     if sbom_files:
-        findings = checked = not_checked = 0
-        reasons: list[str] = []
-        for path in sbom_files:
-            data = _load(path)
-            findings += len(data.get("findings") or [])
-            checked += int(data.get("packages_checked", 0) or 0)
-            not_checked += int(data.get("not_checked", 0) or 0)
-            for reason in (data.get("not_checked_reasons") or {}):
-                if reason not in reasons:
-                    reasons.append(reason)
-        status = STATUS_PARTIAL if not_checked else STATUS_ASSESSED
+        cov = _coverage(sbom_files)
         ledger.entries.append(_entry(
-            "sbom", status, findings=findings, checked=checked,
-            total=checked + not_checked,
-            reason=(f"{not_checked} component(s) could not be mapped to "
-                    f"vulnerability data: " + "; ".join(reasons[:3]))
-            if not_checked else ""))
+            "sbom", cov.status, findings=cov.findings, checked=cov.checked,
+            total=cov.checked + cov.not_checked, reason=cov.reason))
     else:
         status = _stage_status(manifest, STAGE_NAMES["sbom"])
         if status == "failed":

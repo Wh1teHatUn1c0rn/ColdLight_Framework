@@ -898,6 +898,19 @@ and `Cargo.lock`; skips vendored trees (`node_modules`, `.venv`, …) and de-dup
 the same package across manifests. Findings sort **KEV first**, then by severity,
 then CVSS. Output shows the fixed version for each one.
 
+> **Nothing is dropped quietly here either.** A dependency file in a format
+> with no parser — `yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`,
+> `poetry.lock`, `Gemfile.lock`, `pom.xml` and ten more — is reported as
+> **NOT READ**, and a dependency the manifest names without pinning (`^18`,
+> `>=2.0`, `latest`, a git URL) is reported as **NOT CHECKED**. Both make the
+> `assurance` row **PARTIAL** rather than ASSESSED. Measured on a real
+> Next.js repository: 12 of 20 declared packages checked, eight unpinned, and
+> a 443-package `npm-shrinkwrap.json` that no parser covers — where the same
+> scan previously reported *12 checked, 0 not checked* and a fully assessed
+> surface. Files and components are counted separately: an unread lockfile
+> never enters the `12 of 20`, because how many packages it holds is unknown
+> until something reads it.
+
 ### SBOM scanning (assess something you didn't build)
 
 A manifest scan needs the source tree. An SBOM scan doesn't — so you can assess

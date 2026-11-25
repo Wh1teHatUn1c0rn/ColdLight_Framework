@@ -26,9 +26,14 @@ def entry_for(ledger, key):
     return next(e for e in ledger.entries if e.key == key)
 
 
-def deps_payload(findings=3, checked=10):
+def deps_payload(findings=3, checked=10, not_checked=0, reasons=None,
+                 not_read=()):
     return {"findings": [{"identifier": f"CVE-{i}"} for i in range(findings)],
-            "packages_checked": checked}
+            "packages_checked": checked,
+            "not_checked": not_checked,
+            "not_checked_reasons": reasons or {},
+            "manifests_not_read": [{"path": f"/repo/{name}",
+                                    "ecosystem": "npm"} for name in not_read]}
 
 
 def code_payload(findings=2, scanned=8):
@@ -47,6 +52,94 @@ def sbom_payload(findings=5, checked=20, not_checked=0, reasons=None):
             "packages_checked": checked,
             "not_checked": not_checked,
             "not_checked_reasons": reasons or {}}
+
+
+# ---------------------------------------------------------------------------
+# Dependency coverage: the row that used to grade its own homework
+#
+# The branch that built this row hard-coded ASSESSED and set its total to the
+# checked count. It never read `not_checked`, so no number the scan could
+# have produced would have changed the verdict -- a scan that read one of two
+# manifests and twelve of twenty declared packages reported full coverage of
+# the surface.
+# ---------------------------------------------------------------------------
+
+def test_unchecked_components_make_the_row_partial(tmp_path):
+    out = artifacts(tmp_path, deps=deps_payload(
+        checked=12, not_checked=8,
+        reasons={"no exact version in the manifest to look up": 8}))
+    entry = entry_for(asr.build_ledger(out), "dependencies")
+    assert entry.status == asr.STATUS_PARTIAL
+    assert (entry.checked, entry.total) == (12, 20)
+    assert "8 component(s)" in entry.reason
+
+
+def test_an_unread_dependency_file_makes_the_row_partial(tmp_path):
+    """Nothing was skipped inside the files that were read -- a whole file
+    went unread. ASSESSED here would be a claim about a file nobody
+    opened."""
+    out = artifacts(tmp_path, deps=deps_payload(
+        checked=12, not_read=["npm-shrinkwrap.json"]))
+    entry = entry_for(asr.build_ledger(out), "dependencies")
+    assert entry.status == asr.STATUS_PARTIAL
+    assert "npm-shrinkwrap.json" in entry.reason
+    assert "no parser" in entry.reason
+
+
+def test_an_unread_file_is_not_counted_as_a_component(tmp_path):
+    """How many packages it holds is unknown until something reads it, so it
+    stays out of the ratio and goes in the reason instead."""
+    out = artifacts(tmp_path, deps=deps_payload(
+        checked=12, not_read=["yarn.lock", "pnpm-lock.yaml"]))
+    entry = entry_for(asr.build_ledger(out), "dependencies")
+    assert (entry.checked, entry.total) == (12, 12)
+    assert "2 dependency file(s)" in entry.reason
+
+
+def test_full_dependency_coverage_is_still_assessed(tmp_path):
+    out = artifacts(tmp_path, deps=deps_payload(checked=10))
+    entry = entry_for(asr.build_ledger(out), "dependencies")
+    assert entry.status == asr.STATUS_ASSESSED
+    assert entry.reason == ""
+
+
+def test_both_surfaces_read_their_coverage_the_same_way(tmp_path):
+    """The defect was one surface's logic written twice and applied once.
+    Given identical numbers the two rows have to reach identical verdicts,
+    which is what a shared reader buys and what nothing else checks."""
+    payload = {"findings": [], "packages_checked": 20, "not_checked": 5,
+               "not_checked_reasons": {"no version to look up": 5}}
+    out = artifacts(tmp_path, deps=dict(payload), sbom=dict(payload))
+    ledger = asr.build_ledger(out)
+    deps = entry_for(ledger, "dependencies")
+    sbom = entry_for(ledger, "sbom")
+    assert ((deps.status, deps.checked, deps.total, deps.reason)
+            == (sbom.status, sbom.checked, sbom.total, sbom.reason))
+    assert deps.status == asr.STATUS_PARTIAL
+
+
+def test_an_older_artifact_without_the_coverage_keys_still_reads(tmp_path):
+    """`assurance --from` reads directories written by earlier versions,
+    which carry none of these keys."""
+    out = artifacts(tmp_path, deps={"findings": [], "packages_checked": 7})
+    entry = entry_for(asr.build_ledger(out), "dependencies")
+    assert entry.status == asr.STATUS_ASSESSED
+    assert (entry.checked, entry.total) == (7, 7)
+
+
+def test_the_partial_dependency_row_reaches_the_rendered_ledger(tmp_path):
+    out = artifacts(tmp_path, deps=deps_payload(
+        checked=12, not_read=["npm-shrinkwrap.json"]))
+    text = asr.text_ledger(asr.build_ledger(out))
+    assert "Partial coverage:" in text
+    assert "npm-shrinkwrap.json" in text
+
+
+def test_the_dependency_row_says_what_its_denominator_counts():
+    """A ratio of 12 of 12 beside an unread lockfile needs the row itself to
+    say that a file with no parser adds nothing to the denominator."""
+    spec = next(c for c in asr.CLASSES if c.key == "dependencies")
+    assert "no parser" in spec.note
 
 
 # ---------------------------------------------------------------------------

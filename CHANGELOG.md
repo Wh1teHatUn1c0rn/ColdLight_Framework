@@ -73,6 +73,46 @@ All notable changes to ColdLight. Format loosely follows
   which is itself one of the kinds it iterates. Found by a mutation probe that
   proved nothing when the loop was deleted. Removed, with the default
   documented as the mechanism that keeps those links.
+- **The dependency scan could report coverage it did not have.** On a real
+  Next.js repository it claimed 12 packages checked and *0 not checked* —
+  the one figure in the report that is about its own blind spots, produced
+  without looking. Three defects compounded into it, and each alone was
+  enough:
+  - `discover_manifests` dropped every file it had no parser for, with no
+    `else` and no trace. The 211 KB `npm-shrinkwrap.json` beside that
+    `package.json` holds 443 resolved packages and left no mark in the
+    report.
+  - `parse_package_json` dropped every spec with no comparable release
+    behind it. Eight of the twenty declared dependencies were bare majors
+    (`^18`, `^20`, `^5`), and all eight vanished silently — which is the
+    whole of the 20-to-12 gap. The same was true of a range in a
+    `requirements.txt`, a `"link": true` entry in a lockfile, and a `go.mod`
+    require with no version.
+  - The `dependencies` branch of the ledger hard-coded `ASSESSED` and set
+    its total to the checked count. It never read `not_checked`, so no
+    number the scan could have produced would have changed the verdict. The
+    `sbom` branch fifteen lines below did it correctly: the same logic,
+    written twice and applied once.
+
+  Every parser now reports what it could not use, a dependency file in a
+  format with no parser reports itself as NOT READ, and both surfaces read
+  their completeness through one shared function rather than two copies of
+  the same idea. The scan above now reads *12 of 20 checked, PARTIAL*, names
+  the unread lockfile, and says why. The point is wider than one lockfile:
+  every format ColdLight does not support now declares itself, which is also
+  what makes declining to write a fragile parser for it an honest answer
+  rather than a silent one.
+  - **Files are counted as files and components as components.** An unread
+    lockfile stays out of the `N of M components` ratio and goes in the
+    reason instead, because how many packages it holds is unknown until
+    something parses it — which is the gap itself. Folding a file count into
+    a component count would have made the ratio false in a new way while
+    fixing the old one.
+  - **Unknown components are de-duplicated the way checked ones are**, so
+    one unpinned `react` across ten `package.json` files is one unknown, not
+    ten. They are deliberately *not* cross-checked against the packages that
+    were checked: a component pinned in one folder and left as a range in
+    another is still unchecked at whatever the second folder resolves to.
 - **The indicator-pack tests dated their fixtures on the wrong clock.** The
   helper built dates with `date.today()` — local time — while `coldlight_ioc`
   dates everything in UTC. On a machine east of UTC, in the window between
@@ -98,6 +138,19 @@ All notable changes to ColdLight. Format loosely follows
   data contains. Vendor bulletin paths vary too much to pattern-match without
   evidence, and a wrongly labelled advisory is worse than an unlabelled
   reference.
+- **Sixteen dependency formats are declared but not parsed.**
+  `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
+  `Gemfile.lock`, `pom.xml` and the rest now say they were not read; nothing
+  reads them. `npm-shrinkwrap.json` is the cheapest of these, since it is
+  `package-lock.json`'s format and `parse_package_lock` already handles it —
+  but npm ranks it *above* `package-lock.json`, so the two-way precedence
+  rule in `discover_manifests` has to become three-way first or a repository
+  carrying both would count every package twice.
+- **The lists hold only files whose sole purpose is declaring
+  dependencies.** `pyproject.toml`, `Cargo.toml` and `build.gradle` are left
+  off deliberately: they frequently carry nothing but build or tool
+  configuration, and a NOT READ line for a file with no dependencies in it
+  would spend the one warning a reader is meant to trust.
 
 ## [1.5.0] — 2026-11-19
 

@@ -785,6 +785,20 @@ def parse_osv_vuln(vuln: dict, *, package: str, ecosystem: str,
 # Manifest parsers -- what is actually installed?
 # ---------------------------------------------------------------------------
 
+# What a parser could not use: (component name, why, in one short phrase).
+# Every parser takes this list and appends to it; one that drops nothing
+# leaves it alone. The uniform signature is the point. A parser is the only
+# thing that knows what it threw away, so asking all of them is what stops
+# the next format's losses from going unmentioned the way these did.
+Skipped = list[tuple[str, str]]
+
+# One reason for every "the manifest does not say which version is installed"
+# case: a range, a tag, a VCS URL, a workspace link. From the reader's side
+# the cause is identical and there is nothing to look up, so they count
+# together on one line rather than splitting one problem across four
+# near-identical ones.
+NO_PINNED_VERSION = "no exact version in the manifest to look up"
+
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "venv", ".venv", "env",
     "__pycache__", "dist", "build", ".tox", ".nox", ".mypy_cache",
@@ -797,8 +811,20 @@ _REQ_RE = re.compile(
 )
 
 
-def parse_requirements(text: str) -> list[tuple[str, str]]:
-    """requirements.txt -> [(name, version)] for `==` pins only."""
+# Loose enough to recognise that a line names a package at all. Used only
+# to tell "a dependency this parser cannot pin" apart from a blank line or a
+# pip flag, so that the first is reported and the second is not.
+_REQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def parse_requirements(text: str,
+                       skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """requirements.txt -> [(name, version)] for `==` pins only.
+
+    A line that names a package without pinning it exactly is reported
+    through `skipped` rather than dropped. `requests>=2.0` is a dependency
+    nobody checked, and saying nothing about it reads as a clean result.
+    """
     out: list[tuple[str, str]] = []
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
@@ -808,10 +834,15 @@ def parse_requirements(text: str) -> list[tuple[str, str]]:
         match = _REQ_RE.match(line)
         if match:
             out.append((match.group("name"), match.group("version")))
+        elif skipped is not None:
+            named = _REQ_NAME_RE.match(line)
+            if named:
+                skipped.append((named.group(0), NO_PINNED_VERSION))
     return out
 
 
-def parse_package_lock(text: str) -> list[tuple[str, str]]:
+def parse_package_lock(text: str,
+                       skipped: Skipped | None = None) -> list[tuple[str, str]]:
     """package-lock.json (v1, v2 and v3 layouts)."""
     data = json.loads(text)
     out: list[tuple[str, str]] = []
@@ -825,6 +856,10 @@ def parse_package_lock(text: str) -> list[tuple[str, str]]:
             version = meta.get("version")
             if name and version:
                 out.append((name, version))
+            elif name and skipped is not None:
+                # A workspace or `"link": true` entry points at a folder in
+                # this repository and carries no registry version.
+                skipped.append((name, NO_PINNED_VERSION))
 
     if not out:  # lockfileVersion 1
         def walk(deps: dict) -> None:
@@ -832,6 +867,8 @@ def parse_package_lock(text: str) -> list[tuple[str, str]]:
                 if isinstance(meta, dict):
                     if meta.get("version"):
                         out.append((name, meta["version"]))
+                    elif skipped is not None:
+                        skipped.append((name, NO_PINNED_VERSION))
                     walk(meta.get("dependencies", {}))
         walk(data.get("dependencies", {}))
 
@@ -841,21 +878,35 @@ def parse_package_lock(text: str) -> list[tuple[str, str]]:
 _SEMVER_PREFIX = re.compile(r"^[\^~>=<\s v]*")
 
 
-def parse_package_json(text: str) -> list[tuple[str, str]]:
-    """package.json -- ranges stripped to their base version (approximate)."""
+def parse_package_json(text: str,
+                       skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """package.json -- ranges stripped to their base version (approximate).
+
+    A spec with no comparable release behind it is reported through
+    `skipped`: a bare major (`^18`), a tag (`latest`), a workspace link, a
+    git URL. These are not exotic. On the first real repository measured,
+    eight of twenty declared dependencies were bare majors, and all eight
+    left no trace -- which is most of how a 20-package project reported 12
+    checked and nothing skipped.
+    """
     data = json.loads(text)
     out: list[tuple[str, str]] = []
     for section in ("dependencies", "devDependencies", "optionalDependencies"):
         for name, spec in (data.get(section) or {}).items():
             if not isinstance(spec, str):
+                if skipped is not None:
+                    skipped.append((name, NO_PINNED_VERSION))
                 continue
             version = _SEMVER_PREFIX.sub("", spec).split(" ")[0].strip()
             if re.match(r"^\d+\.\d+", version):
                 out.append((name, version))
+            elif skipped is not None:
+                skipped.append((name, NO_PINNED_VERSION))
     return out
 
 
-def parse_go_mod(text: str) -> list[tuple[str, str]]:
+def parse_go_mod(text: str,
+                 skipped: Skipped | None = None) -> list[tuple[str, str]]:
     """go.mod -- both `require (...)` blocks and single-line requires."""
     out: list[tuple[str, str]] = []
     in_block = False
@@ -876,10 +927,13 @@ def parse_go_mod(text: str) -> list[tuple[str, str]]:
         parts = line.split()
         if len(parts) >= 2 and parts[1].startswith("v"):
             out.append((parts[0], parts[1].lstrip("v")))
+        elif parts and skipped is not None:
+            skipped.append((parts[0], NO_PINNED_VERSION))
     return out
 
 
-def parse_cargo_lock(text: str) -> list[tuple[str, str]]:
+def parse_cargo_lock(text: str,
+                     skipped: Skipped | None = None) -> list[tuple[str, str]]:
     """Cargo.lock -- [[package]] entries."""
     import tomllib
 
@@ -889,7 +943,22 @@ def parse_cargo_lock(text: str) -> list[tuple[str, str]]:
         name, version = pkg.get("name"), pkg.get("version")
         if name and version:
             out.append((name, version))
+        elif name and skipped is not None:
+            skipped.append((name, NO_PINNED_VERSION))
     return out
+
+
+# OSV's ecosystem identifiers, spelled as the API expects them, verified
+# against the OSV schema's own ecosystem table. A name is easy to get subtly
+# wrong -- "NPM", "PyPi", "Swift" -- and OSV validates this string, returning
+# HTTP 400 for one it does not recognise, so a single misspelt entry turns
+# every package in that ecosystem into a lookup error instead of a result.
+# Both manifest tables draw their values from here, so a format added to
+# either cannot invent a spelling.
+OSV_ECOSYSTEMS = frozenset({
+    "crates.io", "Go", "Hex", "Maven", "npm", "NuGet", "Packagist", "Pub",
+    "PyPI", "RubyGems", "SwiftURL",
+})
 
 
 # filename -> (OSV ecosystem, parser, precedence) -- higher precedence wins
@@ -902,14 +971,69 @@ MANIFESTS: dict[str, tuple[str, object, int]] = {
 }
 
 
-def discover_manifests(root: str | Path) -> list[tuple[Path, str, object]]:
-    """Walk a tree and return the dependency manifests worth scanning."""
+# Dependency files with no parser here, mapped to the ecosystem they would
+# have belonged to. Being on this list is what makes a format say "nobody
+# read me" instead of disappearing, so adding an entry is useful even with no
+# intention of ever parsing it -- and is the honest alternative to writing a
+# fragile parser for a format we do not control.
+#
+# Only files whose sole purpose is to declare dependencies are listed.
+# pyproject.toml, Cargo.toml and build.gradle are left out deliberately: they
+# frequently hold nothing but build or tool configuration, and a NOT READ
+# line for a file with no dependencies in it would spend the one warning
+# people are supposed to trust. go.sum is left out for the same reason --
+# it holds checksums for the go.mod that was read, not an inventory of its
+# own.
+UNPARSED_MANIFESTS: dict[str, str] = {
+    "yarn.lock": "npm",
+    "pnpm-lock.yaml": "npm",
+    "npm-shrinkwrap.json": "npm",
+    "bun.lockb": "npm",
+    "poetry.lock": "PyPI",
+    "Pipfile.lock": "PyPI",
+    "uv.lock": "PyPI",
+    "pdm.lock": "PyPI",
+    "Gemfile.lock": "RubyGems",
+    "composer.lock": "Packagist",
+    "pom.xml": "Maven",
+    "gradle.lockfile": "Maven",
+    "packages.lock.json": "NuGet",
+    "mix.lock": "Hex",
+    "pubspec.lock": "Pub",
+    "Package.resolved": "SwiftURL",
+}
+
+
+@dataclass
+class ManifestScan:
+    """One walk of a tree: the dependency files that can be read, and the
+    ones recognised but not.
+
+    Both come out of the same walk on purpose. The first version returned
+    only the readable ones and dropped the rest on the floor, so a repository
+    whose real dependency tree lived in a lockfile nobody had written a
+    parser for reported "0 not checked" -- the report's single claim about
+    its own blind spots, made without looking. Returning both together is
+    what makes that claim answerable.
+    """
+    found: list[tuple[Path, str, object]] = field(default_factory=list)
+    # (path, the ecosystem it would have belonged to)
+    not_read: list[tuple[Path, str]] = field(default_factory=list)
+
+
+def discover_manifests(root: str | Path) -> ManifestScan:
+    """Walk a tree for dependency manifests: the ones worth scanning, and the
+    ones recognised but unreadable."""
     root = Path(root)
-    found: list[tuple[Path, str, object]] = []
+    scan = ManifestScan()
 
     if root.is_file():
         eco_parser = _manifest_for(root)
-        return [(root, *eco_parser)] if eco_parser else []
+        if eco_parser:
+            scan.found.append((root, *eco_parser))
+        elif root.name in UNPARSED_MANIFESTS:
+            scan.not_read.append((root, UNPARSED_MANIFESTS[root.name]))
+        return scan
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
@@ -923,9 +1047,18 @@ def discover_manifests(root: str | Path) -> list[tuple[Path, str, object]]:
         for name in sorted(names):
             entry = _manifest_for(here / name)
             if entry:
-                found.append((here / name, *entry))
+                scan.found.append((here / name, *entry))
+            elif name in UNPARSED_MANIFESTS:
+                # Reported even when a readable manifest sits beside it, and
+                # no precedence rule suppresses it. A package.json lists the
+                # direct dependencies at approximate versions; the lockfile
+                # next to it resolves the whole tree. Reading one is not
+                # reading the other, and letting the readable file stand as
+                # cover for the unreadable one is how twelve packages came to
+                # be reported in place of four hundred and forty-four.
+                scan.not_read.append((here / name, UNPARSED_MANIFESTS[name]))
 
-    return found
+    return scan
 
 
 def _manifest_for(path: Path) -> tuple[str, object] | None:
@@ -949,7 +1082,6 @@ class ScanResult:
     findings: list[Finding] = field(default_factory=list)
     manifests: list[str] = field(default_factory=list)
     packages_checked: int = 0
-    unpinned_skipped: int = 0
     errors: list[str] = field(default_factory=list)
     # Where the inventory came from, e.g. "SBOM: CycloneDX 1.5 via syft".
     source_label: str = ""
@@ -957,6 +1089,13 @@ class ScanResult:
     # reported as unknown, never as clean.
     not_checked: int = 0
     not_checked_reasons: dict[str, int] = field(default_factory=dict)
+    # Dependency files found and NOT read, because no parser covers the
+    # format: (path, ecosystem). Counted as files and deliberately kept out
+    # of `not_checked`, because how many components one holds is unknown
+    # until something parses it -- which is the gap itself. Folding a file
+    # count into a component count would make "N of M components" false in a
+    # new way while fixing the old one.
+    manifests_not_read: list[tuple[str, str]] = field(default_factory=list)
 
 
 def scan_dependencies(root: str | Path, *, workers: int = 8,
@@ -964,15 +1103,25 @@ def scan_dependencies(root: str | Path, *, workers: int = 8,
     """Find dependency manifests under `root` and check every pinned package
     against OSV. Pure lookup: nothing is installed, executed or modified."""
     result = ScanResult()
-    manifests = discover_manifests(root)
-    if not manifests:
+    scan = discover_manifests(root)
+    # Recorded before the early return. A tree holding nothing but a
+    # pnpm-lock.yaml has no readable manifest, and reporting that as an empty
+    # scan rather than an unread one is the whole of the bug.
+    result.manifests_not_read = [(str(path), eco) for path, eco in scan.not_read]
+    if not scan.found:
         return result
 
     jobs: list[tuple[str, str, str, str]] = []  # name, version, ecosystem, location
-    for path, ecosystem, parser in manifests:
+    # (ecosystem, lowercased name) -> why it could not be checked. Keyed, so
+    # these are de-duplicated the same way checked packages are and the two
+    # halves of "N of M" are counted alike: one unpinned `react` across ten
+    # package.json files is one unknown, not ten.
+    unknown: dict[tuple[str, str], str] = {}
+    for path, ecosystem, parser in scan.found:
+        skipped: Skipped = []
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
-            packages = parser(text)
+            packages = parser(text, skipped)
         except Exception as exc:  # noqa: BLE001 - one bad manifest must not kill the scan
             result.errors.append(f"{path}: {exc}")
             continue
@@ -981,6 +1130,17 @@ def scan_dependencies(root: str | Path, *, workers: int = 8,
         rel = str(path)
         for name, version in packages:
             jobs.append((name, version, ecosystem, rel))
+        for name, reason in skipped:
+            # Not cross-checked against `jobs`. A component pinned in one
+            # folder and left as a range in another is still unchecked at
+            # whatever version the second folder resolves to -- and that
+            # version being unknown is the entire reason it is here.
+            unknown.setdefault((ecosystem, name.lower()), reason)
+
+    result.not_checked += len(unknown)
+    for reason in unknown.values():
+        result.not_checked_reasons[reason] = (
+            result.not_checked_reasons.get(reason, 0) + 1)
 
     return scan_components(jobs, workers=workers, progress=progress,
                            result=result)
@@ -1233,6 +1393,14 @@ def text_report(result: ScanResult, *, verbose: bool = False) -> str:
         for reason, count in result.not_checked_reasons.items():
             out.append(f"     {count:>5}  {reason}")
 
+    if result.manifests_not_read:
+        out.append("")
+        out.append(f"!! {len(result.manifests_not_read)} dependency file(s) "
+                   f"were NOT READ -- no parser for the format.")
+        out.append("   Whatever they list is UNKNOWN, not clean:")
+        for not_read_path, not_read_eco in result.manifests_not_read:
+            out.append(f"     {not_read_path}  ({not_read_eco})")
+
     if result.findings:
         out.append("")
         for finding in result.findings:
@@ -1244,7 +1412,9 @@ def text_report(result: ScanResult, *, verbose: bool = False) -> str:
         for err in result.errors[:10]:
             out.append(f"  - {err}")
 
-    if not result.manifests:
+    # Only when nothing was recognised at all. "No dependency manifests
+    # found" printed beside a NOT READ list says two opposite things.
+    if not result.manifests and not result.manifests_not_read:
         out.append("")
         out.append("No dependency manifests found. Supported: requirements*.txt, "
                    "package-lock.json, package.json, go.mod, Cargo.lock")
@@ -1261,6 +1431,8 @@ def json_report(result: ScanResult) -> dict:
         "packages_checked": result.packages_checked,
         "not_checked": result.not_checked,
         "not_checked_reasons": result.not_checked_reasons,
+        "manifests_not_read": [{"path": p, "ecosystem": e}
+                               for p, e in result.manifests_not_read],
         "severity_counts": severity_counts(result.findings),
         "known_exploited": sum(1 for f in result.findings if f.kev),
         "findings": [f.to_dict() for f in result.findings],

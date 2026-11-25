@@ -1,6 +1,7 @@
 """Tests for coldlight_vulnintel. Fully offline: the HTTP layer is stubbed."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -120,7 +121,8 @@ def test_discover_manifests_finds_and_skips(tmp_path):
     vendored.mkdir(parents=True)
     (vendored / "package.json").write_text("{}")
 
-    found = {p.name for p, _eco, _parser in vi.discover_manifests(tmp_path)}
+    found = {p.name for p, _eco, _parser in
+             vi.discover_manifests(tmp_path).found}
     assert found == {"requirements.txt", "go.mod"}
 
 
@@ -130,8 +132,255 @@ def test_lockfile_wins_over_package_json(tmp_path):
         "lockfileVersion": 3,
         "packages": {"node_modules/a": {"version": "1.0.0"}},
     }))
-    found = {p.name for p, _eco, _parser in vi.discover_manifests(tmp_path)}
+    found = {p.name for p, _eco, _parser in
+             vi.discover_manifests(tmp_path).found}
     assert found == {"package-lock.json"}
+
+
+# ---------------------------------------------------------------------------
+# Saying what was NOT read
+#
+# A scan that drops what it cannot read reports "0 not checked" without ever
+# having looked -- the one claim in the report that is about its own blind
+# spots. These cover both halves of that: files no parser covers, and
+# components inside a file that was read but whose version it could not
+# resolve.
+# ---------------------------------------------------------------------------
+
+def test_a_file_no_parser_covers_is_reported_not_dropped(tmp_path):
+    (tmp_path / "yarn.lock").write_text("# yarn lockfile v1\n")
+    scan = vi.discover_manifests(tmp_path)
+    assert scan.found == []
+    assert [(p.name, eco) for p, eco in scan.not_read] == [("yarn.lock", "npm")]
+
+
+def test_an_unread_file_is_reported_beside_a_readable_one(tmp_path):
+    """The measured case. A package.json gives twelve direct dependencies at
+    approximate versions; the npm-shrinkwrap.json beside it resolves four
+    hundred and forty-three. Letting the readable file stand as cover for the
+    unreadable one is how the first reported in place of the second."""
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"a": "1.0.0"}}))
+    (tmp_path / "npm-shrinkwrap.json").write_text("{}")
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _pa in scan.found] == ["package.json"]
+    assert [p.name for p, _e in scan.not_read] == ["npm-shrinkwrap.json"]
+
+
+def test_a_tree_of_only_unreadable_files_is_not_an_empty_scan(tmp_path):
+    """No readable manifest, so the scan returns early -- but it has to carry
+    the unread file out with it, or an unscannable repository reads exactly
+    like a clean one."""
+    (tmp_path / "poetry.lock").write_text("[[package]]\n")
+    result = vi.scan_dependencies(tmp_path)  # no network: nothing to look up
+    assert result.packages_checked == 0
+    assert result.manifests == []
+    assert [Path(p).name for p, _e in result.manifests_not_read] == [
+        "poetry.lock"]
+
+
+def test_a_file_that_is_not_a_dependency_file_is_not_reported(tmp_path):
+    """The NOT READ line is the one warning a reader is meant to trust. Files
+    that often hold no dependencies at all -- pyproject.toml, Cargo.toml,
+    build.gradle -- are left off the list for that reason, and go.sum is left
+    off because the go.mod it belongs to was read."""
+    for name in ("README.md", "pyproject.toml", "Cargo.toml",
+                 "build.gradle", "go.sum", "tsconfig.json"):
+        (tmp_path / name).write_text("")
+    scan = vi.discover_manifests(tmp_path)
+    assert scan.not_read == []
+
+
+def test_an_unreadable_file_named_directly_is_reported(tmp_path):
+    path = tmp_path / "Gemfile.lock"
+    path.write_text("GEM\n")
+    scan = vi.discover_manifests(path)
+    assert scan.found == []
+    assert [p.name for p, _e in scan.not_read] == ["Gemfile.lock"]
+
+
+def test_no_format_is_both_parsed_and_unparsed():
+    """A file on both lists would be read and then reported as unread. The
+    two tables have to stay disjoint, and nothing else enforces it."""
+    for name in vi.UNPARSED_MANIFESTS:
+        assert vi._manifest_for(Path(name)) is None, name
+
+
+@pytest.mark.parametrize("table", ["MANIFESTS", "UNPARSED_MANIFESTS"])
+def test_every_ecosystem_name_is_one_osv_accepts(table):
+    """Checked per entry, not as a set. An earlier version of this asserted
+    that npm and PyPI appeared somewhere in both tables, which stayed true
+    with one entry misspelt -- and OSV answers an unrecognised ecosystem with
+    HTTP 400, so one wrong name costs every lookup in it."""
+    for name, value in getattr(vi, table).items():
+        eco = value[0] if isinstance(value, tuple) else value
+        assert eco in vi.OSV_ECOSYSTEMS, (name, eco)
+
+
+def test_the_parsers_cover_the_ecosystems_they_claim():
+    """requirements*.txt is handled outside MANIFESTS, so its ecosystem is
+    spelled in a third place and this is the only thing that compares it."""
+    assert vi._manifest_for(Path("requirements.txt"))[0] in vi.OSV_ECOSYSTEMS
+    assert vi._manifest_for(Path("requirements-dev.txt"))[0] == "PyPI"
+
+
+# ---- components inside a file that WAS read --------------------------------
+
+def test_a_requirements_range_is_reported_not_dropped():
+    skipped = []
+    got = vi.parse_requirements(
+        "pinned==1.0\nranged>=2.0\nloose\n", skipped)
+    assert got == [("pinned", "1.0")]
+    assert sorted(n for n, _r in skipped) == ["loose", "ranged"]
+    assert {r for _n, r in skipped} == {vi.NO_PINNED_VERSION}
+
+
+def test_a_pip_flag_is_not_reported_as_a_dependency():
+    """Only lines that name a package count. A flag or an include is not a
+    dependency nobody checked, and reporting it would spend the warning."""
+    skipped = []
+    vi.parse_requirements(
+        "# a comment\n\n-r other.txt\n--index-url https://x.invalid\n",
+        skipped)
+    assert skipped == []
+
+
+def test_a_bare_major_in_package_json_is_reported():
+    """Eight of twenty dependencies on the first repository measured were
+    bare majors, and all eight left no trace."""
+    skipped = []
+    got = vi.parse_package_json(json.dumps({"dependencies": {
+        "exact": "1.2.3", "caret": "^18", "tag": "latest",
+        "workspace": "workspace:*", "git": "github:o/r",
+    }}), skipped)
+    assert got == [("exact", "1.2.3")]
+    assert sorted(n for n, _r in skipped) == [
+        "caret", "git", "tag", "workspace"]
+
+
+def test_a_non_string_package_json_spec_is_reported():
+    skipped = []
+    vi.parse_package_json(
+        json.dumps({"dependencies": {"odd": {"version": "1.0.0"}}}), skipped)
+    assert [n for n, _r in skipped] == ["odd"]
+
+
+def test_a_lockfile_entry_with_no_version_is_reported():
+    skipped = []
+    got = vi.parse_package_lock(json.dumps({
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "root"},
+            "node_modules/a": {"version": "1.0.0"},
+            "node_modules/b": {"link": True, "resolved": "../b"},
+        },
+    }), skipped)
+    assert got == [("a", "1.0.0")]
+    assert [n for n, _r in skipped] == ["b"]
+
+
+def test_a_go_require_without_a_version_is_reported():
+    skipped = []
+    got = vi.parse_go_mod(
+        "module x\nrequire (\n  a/b v1.0.0\n  c/d\n)\n", skipped)
+    assert got == [("a/b", "1.0.0")]
+    assert [n for n, _r in skipped] == ["c/d"]
+
+
+def test_a_cargo_package_without_a_version_is_reported():
+    skipped = []
+    got = vi.parse_cargo_lock(
+        '[[package]]\nname = "a"\nversion = "1.0.0"\n\n'
+        '[[package]]\nname = "b"\n', skipped)
+    assert got == [("a", "1.0.0")]
+    assert [n for n, _r in skipped] == ["b"]
+
+
+@pytest.mark.parametrize("parser, text, expected", [
+    ("parse_requirements", "a==1.0", [("a", "1.0")]),
+    ("parse_package_json", '{"dependencies": {"a": "1.0.0"}}',
+     [("a", "1.0.0")]),
+    ("parse_package_lock",
+     '{"lockfileVersion": 3, "packages": {"node_modules/a": '
+     '{"version": "1.0.0"}}}', [("a", "1.0.0")]),
+    ("parse_go_mod", "require a/b v1.0.0", [("a/b", "1.0.0")]),
+    ("parse_cargo_lock", '[[package]]\nname = "a"\nversion = "1.0.0"',
+     [("a", "1.0.0")]),
+])
+def test_every_parser_still_works_without_the_skip_list(parser, text, expected):
+    """The list is optional, so a caller that does not care what was dropped
+    -- which is every caller outside scan_dependencies -- keeps working."""
+    assert getattr(vi, parser)(text) == expected
+
+
+# ---- what the scan and the reports do with it -----------------------------
+
+def _unpinned_tree(tmp_path, **specs):
+    """A package.json nothing in it can be looked up, so scan_dependencies
+    reaches no network: there are no jobs to run."""
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": specs or {"react": "^18"}}))
+    return vi.scan_dependencies(tmp_path)
+
+
+def test_an_unpinned_component_reaches_not_checked(tmp_path):
+    result = _unpinned_tree(tmp_path)
+    assert result.packages_checked == 0
+    assert result.not_checked == 1
+    assert result.not_checked_reasons == {vi.NO_PINNED_VERSION: 1}
+
+
+def test_the_same_unpinned_package_twice_counts_once(tmp_path):
+    """Checked packages are de-duplicated by identity, so the unknowns beside
+    them have to be too, or the two halves of "N of M" are counted on
+    different bases."""
+    for folder in ("one", "two"):
+        sub = tmp_path / folder
+        sub.mkdir()
+        (sub / "package.json").write_text(
+            json.dumps({"dependencies": {"react": "^18"}}))
+    result = vi.scan_dependencies(tmp_path)
+    assert result.not_checked == 1
+
+
+def test_the_report_says_which_files_were_not_read(tmp_path):
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: 6.0\n")
+    out = vi.text_report(vi.scan_dependencies(tmp_path))
+    assert "NOT READ" in out
+    assert "pnpm-lock.yaml" in out
+    assert "UNKNOWN, not clean" in out
+
+
+def test_nothing_found_is_not_claimed_beside_an_unread_file(tmp_path):
+    """"No dependency manifests found" printed next to a NOT READ list says
+    two opposite things in one report."""
+    (tmp_path / "composer.lock").write_text("{}")
+    out = vi.text_report(vi.scan_dependencies(tmp_path))
+    assert "No dependency manifests found" not in out
+
+
+def test_nothing_found_is_still_said_when_nothing_was_found(tmp_path):
+    (tmp_path / "README.md").write_text("hi")
+    out = vi.text_report(vi.scan_dependencies(tmp_path))
+    assert "No dependency manifests found" in out
+
+
+def test_the_json_report_carries_the_unread_files(tmp_path):
+    (tmp_path / "uv.lock").write_text("version = 1\n")
+    payload = vi.json_report(vi.scan_dependencies(tmp_path))
+    assert payload["manifests_not_read"] == [
+        {"path": str(tmp_path / "uv.lock"), "ecosystem": "PyPI"}]
+
+
+def test_an_unpinned_component_is_not_folded_into_the_file_count(tmp_path):
+    """Files and components are different units. Counting an unread file as a
+    component would make "N of M components" false in a new way."""
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"react": "^18"}}))
+    (tmp_path / "yarn.lock").write_text("# yarn\n")
+    result = vi.scan_dependencies(tmp_path)
+    assert result.not_checked == 1               # the component
+    assert len(result.manifests_not_read) == 1   # the file, counted apart
 
 
 # ---------------------------------------------------------------------------
