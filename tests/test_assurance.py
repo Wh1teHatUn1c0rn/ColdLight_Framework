@@ -79,10 +79,10 @@ def test_an_unread_dependency_file_makes_the_row_partial(tmp_path):
     went unread. ASSESSED here would be a claim about a file nobody
     opened."""
     out = artifacts(tmp_path, deps=deps_payload(
-        checked=12, not_read=["npm-shrinkwrap.json"]))
+        checked=12, not_read=["pnpm-lock.yaml"]))
     entry = entry_for(asr.build_ledger(out), "dependencies")
     assert entry.status == asr.STATUS_PARTIAL
-    assert "npm-shrinkwrap.json" in entry.reason
+    assert "pnpm-lock.yaml" in entry.reason
     assert "no parser" in entry.reason
 
 
@@ -129,10 +129,10 @@ def test_an_older_artifact_without_the_coverage_keys_still_reads(tmp_path):
 
 def test_the_partial_dependency_row_reaches_the_rendered_ledger(tmp_path):
     out = artifacts(tmp_path, deps=deps_payload(
-        checked=12, not_read=["npm-shrinkwrap.json"]))
+        checked=12, not_read=["pnpm-lock.yaml"]))
     text = asr.text_ledger(asr.build_ledger(out))
     assert "Partial coverage:" in text
-    assert "npm-shrinkwrap.json" in text
+    assert "pnpm-lock.yaml" in text
 
 
 def test_the_dependency_row_says_what_its_denominator_counts():
@@ -659,3 +659,369 @@ def test_a_failed_ai_stage_is_not_reported_as_one_nobody_ran(tmp_path):
         tmp_path, asr.STAGE_NAMES["ai_ml"], "it crashed"), "ai_ml")
     assert entry.status == asr.STATUS_FAILED
     assert "it crashed" in entry.reason
+# ---------------------------------------------------------------------------
+# The time axis: this ledger against an earlier one
+#
+# --require-complete asks whether a run is complete. It cannot ask whether a
+# run is weaker than the last one, which is the question that catches rot: a
+# class falling from ASSESSED to PARTIAL reads as an ordinary PARTIAL row to
+# every reader who did not memorise last month's report.
+#
+# The hard part is not detecting a fall. It is NOT firing on healthy change.
+# A gate that goes red when a repository grows is a gate somebody switches
+# off, and a switched-off gate catches nothing -- so the cases below that
+# assert "no regression" carry as much weight as the ones that assert one.
+# ---------------------------------------------------------------------------
+
+def ledger_of(status=asr.STATUS_PARTIAL, checked=None, total=None,
+              key="dependencies", label="Language dependencies"):
+    """A one-class ledger, so each test is about exactly one movement."""
+    ledger = asr.Ledger(generated="2026-11-25T00:00:00Z", source="today")
+    ledger.entries.append(asr.LedgerEntry(
+        key=key, label=label, tier=asr.TIER_COVERED, status=status,
+        checked=checked, total=total))
+    return ledger
+
+
+def earlier(status=asr.STATUS_PARTIAL, checked=None, total=None,
+            key="dependencies", entries=None):
+    """An earlier ledger in the shape it comes off disk: a plain dict."""
+    if entries is None:
+        entries = [{"key": key, "label": "Language dependencies",
+                    "status": status, "checked": checked, "total": total}]
+    return {"tool": asr.LEDGER_TOOL, "generated": "2026-10-25T00:00:00Z",
+            "source": "last month", "entries": entries}
+
+
+def moved(now, then):
+    """The single change between two one-class ledgers, as a kind."""
+    comparison = asr.compare_ledgers(now, then, "last-month.json")
+    if comparison.degraded:
+        return asr.CHANGE_DEGRADED
+    if comparison.improved:
+        return asr.CHANGE_IMPROVED
+    if comparison.uncomparable:
+        return asr.CHANGE_UNCOMPARABLE
+    return "held"
+
+
+# ---- a status that moved --------------------------------------------------
+
+def test_a_class_that_fell_from_assessed_to_partial_is_a_regression():
+    comparison = asr.compare_ledgers(
+        ledger_of(asr.STATUS_PARTIAL), earlier(asr.STATUS_ASSESSED), "p.json")
+    assert len(comparison.degraded) == 1
+    assert comparison.degraded[0].detail == (
+        "status fell from ASSESSED to PARTIAL")
+
+
+def test_a_class_that_rose_is_reported_and_never_fails():
+    """Reported, because a comparison that showed only bad news would be as
+    partial a picture as a report that showed only good."""
+    comparison = asr.compare_ledgers(
+        ledger_of(asr.STATUS_ASSESSED), earlier(asr.STATUS_PARTIAL), "p.json")
+    assert not comparison.degraded
+    assert len(comparison.improved) == 1
+
+
+def test_an_unchanged_ledger_shows_no_movement():
+    comparison = asr.compare_ledgers(
+        ledger_of(asr.STATUS_PARTIAL, 12, 20),
+        earlier(asr.STATUS_PARTIAL, 12, 20), "p.json")
+    assert not comparison.degraded
+    assert not comparison.improved
+    assert comparison.compared == 1
+
+
+@pytest.mark.parametrize("worse,better", [
+    (asr.STATUS_FAILED, asr.STATUS_NOT_ASSESSED),
+    (asr.STATUS_FAILED, asr.STATUS_PARTIAL),
+    (asr.STATUS_FAILED, asr.STATUS_ASSESSED),
+    (asr.STATUS_NOT_ASSESSED, asr.STATUS_PARTIAL),
+    (asr.STATUS_NOT_ASSESSED, asr.STATUS_ASSESSED),
+    (asr.STATUS_PARTIAL, asr.STATUS_ASSESSED),
+])
+def test_every_ordered_pair_of_statuses_moves_the_way_its_name_implies(
+        worse, better):
+    """_STATUS_RANK sat in this module unread from the day it was written
+    until the comparison needed it. Asserted over every ordered pair rather
+    than by its values, so the ordering is pinned by meaning: a fifth status
+    added without a rank raises KeyError here instead of on a real ledger."""
+    assert set(asr._STATUS_RANK) == {
+        asr.STATUS_ASSESSED, asr.STATUS_PARTIAL, asr.STATUS_NOT_ASSESSED,
+        asr.STATUS_FAILED}
+    assert moved(ledger_of(worse), earlier(better)) == asr.CHANGE_DEGRADED
+    assert moved(ledger_of(better), earlier(worse)) == asr.CHANGE_IMPROVED
+
+
+# ---- a share that moved under an unchanged status -------------------------
+
+@pytest.mark.parametrize("what,then_pair,now_pair,expected", [
+    ("pins loosened, nothing added", (20, 20), (12, 20), asr.CHANGE_DEGRADED),
+    ("surface grew, none of it pinned", (12, 20), (12, 30),
+     asr.CHANGE_DEGRADED),
+    ("one single new unpinned component", (12, 20), (12, 21),
+     asr.CHANGE_DEGRADED),
+    ("surface grew, coverage held", (12, 20), (18, 30), "held"),
+    ("dependencies removed, share held", (12, 20), (6, 10), "held"),
+    ("the same share, different integers", (1, 2), (2, 4), "held"),
+    ("one more component pinned", (12, 20), (13, 20), asr.CHANGE_IMPROVED),
+    ("surface grew and coverage with it", (12, 20), (21, 30),
+     asr.CHANGE_IMPROVED),
+])
+def test_the_share_decides_not_the_raw_count(what, then_pair, now_pair,
+                                             expected):
+    """The raw checked count moves for innocent reasons in both directions:
+    dropping five dependencies lowers it, and a repository that doubled in
+    size raises it while coverage halves. Three of these eight cases exist
+    only to assert the gate stays quiet, because a gate that fires on growth
+    is one that gets switched off."""
+    assert moved(ledger_of(asr.STATUS_PARTIAL, *now_pair),
+                 earlier(asr.STATUS_PARTIAL, *then_pair)) == expected, what
+
+
+def test_one_more_unknown_component_is_a_regression_at_any_scale():
+    """The epsilon in the share comparison is there for float representation
+    only. It is not a "small enough to ignore" threshold: deciding which
+    unknowns are too small to mention is the reasoning this ledger exists to
+    refuse, so a single new unknown in ten thousand still counts."""
+    assert moved(ledger_of(asr.STATUS_PARTIAL, 9999, 10000),
+                 earlier(asr.STATUS_PARTIAL, 10000, 10000)) == (
+        asr.CHANGE_DEGRADED)
+
+
+def test_a_status_fall_outranks_a_coverage_rise():
+    """One verdict per class. A class whose coverage rose while its status
+    fell is weaker, and reporting both movements would let a reader pick."""
+    comparison = asr.compare_ledgers(
+        ledger_of(asr.STATUS_PARTIAL, 20, 20),
+        earlier(asr.STATUS_ASSESSED, 12, 20), "p.json")
+    assert len(comparison.degraded) == 1
+    assert not comparison.improved
+    assert "status fell" in comparison.degraded[0].detail
+
+
+@pytest.mark.parametrize("then_pair,now_pair", [
+    ((None, None), (None, None)),
+    ((None, None), (12, 20)),
+    ((12, 20), (None, None)),
+])
+def test_a_class_with_no_denominator_is_compared_on_status_alone(then_pair,
+                                                                 now_pair):
+    """Awareness has no denominator by design -- the number of people who
+    received the lure is not known to this tool. Such a class still compares
+    on status, and never invents a share to compare."""
+    assert moved(ledger_of(asr.STATUS_PARTIAL, *now_pair),
+                 earlier(asr.STATUS_PARTIAL, *then_pair)) == "held"
+
+
+@pytest.mark.parametrize("checked,total", [
+    ("12", 20), (12, "20"), (12, 0), (12, -1), (-1, 20), (True, 20),
+    (None, 20), (12, None), ({}, []),
+])
+def test_a_malformed_earlier_denominator_never_becomes_a_share(checked,
+                                                               total):
+    """An older or hand-edited ledger must not crash the comparison, and must
+    not yield a share from values that cannot carry one. bool is an int in
+    Python, so True/20 would otherwise read as a real 5% coverage."""
+    assert moved(ledger_of(asr.STATUS_PARTIAL, 12, 20),
+                 earlier(asr.STATUS_PARTIAL, checked, total)) == "held"
+
+
+# ---- the honesty guards ---------------------------------------------------
+
+def test_a_file_that_is_not_a_ledger_is_refused(tmp_path):
+    """The quiet failure this guards: a deps.json passed here by mistake
+    parses as JSON, offers no classes to compare, and would let the
+    comparison report no regressions about a file that never held a ledger."""
+    path = tmp_path / "deps.json"
+    path.write_text(json.dumps(deps_payload()), encoding="utf-8")
+    with pytest.raises(asr.AssuranceError) as exc:
+        asr.load_ledger(path)
+    assert "not an assurance ledger" in str(exc.value)
+
+
+def test_a_ledger_with_no_entries_list_is_refused(tmp_path):
+    path = tmp_path / "ledger.json"
+    path.write_text(json.dumps({"tool": asr.LEDGER_TOOL}), encoding="utf-8")
+    with pytest.raises(asr.AssuranceError) as exc:
+        asr.load_ledger(path)
+    assert "no" in str(exc.value) and "entries" in str(exc.value)
+
+
+def test_unparseable_json_is_refused(tmp_path):
+    path = tmp_path / "ledger.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(asr.AssuranceError):
+        asr.load_ledger(path)
+
+
+def test_a_real_ledger_round_trips_through_the_loader(tmp_path):
+    """The loader's validation has to accept what this tool actually writes,
+    or the gate is unusable the first time somebody runs it."""
+    built = asr.build_ledger(artifacts(tmp_path, deps=deps_payload()))
+    path = tmp_path / "ledger.json"
+    path.write_text(json.dumps(built.to_dict()), encoding="utf-8")
+    comparison = asr.compare_ledgers(built, asr.load_ledger(path), str(path))
+    assert comparison.compared == len(built.entries)
+    assert not comparison.degraded and not comparison.improved
+
+
+def test_comparing_against_nothing_comparable_raises_instead_of_passing():
+    """The one that matters most. Zero comparable classes has exactly one
+    honest answer, and "no regressions" is not it."""
+    with pytest.raises(asr.AssuranceError) as exc:
+        asr.compare_ledgers(ledger_of(), earlier(entries=[]), "p.json")
+    assert "false pass" in str(exc.value)
+
+
+def test_an_unrecognised_earlier_status_is_not_quietly_compared():
+    now = ledger_of(asr.STATUS_ASSESSED)
+    now.entries.append(asr.LedgerEntry(
+        key="sbom", label="Bill of materials", tier=asr.TIER_COVERED,
+        status=asr.STATUS_ASSESSED))
+    comparison = asr.compare_ledgers(
+        now,
+        earlier(entries=[{"key": "dependencies", "status": "PROBABLY FINE"},
+                         {"key": "sbom", "status": asr.STATUS_ASSESSED}]),
+        "p.json")
+    assert comparison.compared == 1
+    assert len(comparison.uncomparable) == 1
+    assert comparison.uncomparable[0].key == "dependencies"
+    assert "not one this version recognises" in (
+        comparison.uncomparable[0].detail)
+
+
+def test_a_class_absent_from_the_earlier_ledger_is_reported():
+    now = ledger_of(asr.STATUS_ASSESSED, key="dependencies")
+    now.entries.append(asr.LedgerEntry(
+        key="sbom", label="Bill of materials", tier=asr.TIER_COVERED,
+        status=asr.STATUS_PARTIAL))
+    comparison = asr.compare_ledgers(
+        now, earlier(asr.STATUS_PARTIAL, key="sbom"), "p.json")
+    assert comparison.compared == 1
+    assert [c.key for c in comparison.uncomparable] == ["dependencies"]
+    assert "absent from the earlier ledger" in (
+        comparison.uncomparable[0].detail)
+
+
+def test_a_class_the_earlier_ledger_had_and_this_one_lacks_is_reported():
+    """The more dangerous of the two directions, and the one the first draft
+    of compare_ledgers dropped with no else -- the same shape as the bug the
+    previous fix was about. A vanished row does not go red; the table simply
+    gets shorter, and two reports read side by side show nothing at all."""
+    comparison = asr.compare_ledgers(
+        ledger_of(key="dependencies"),
+        earlier(entries=[
+            {"key": "dependencies", "status": asr.STATUS_PARTIAL},
+            {"key": "a_class_this_version_dropped", "label": "Retired",
+             "status": asr.STATUS_ASSESSED}]),
+        "p.json")
+    vanished = [c for c in comparison.uncomparable
+                if c.key == "a_class_this_version_dropped"]
+    assert len(vanished) == 1
+    assert "no row for it at all" in vanished[0].detail
+    assert vanished[0].before == asr.STATUS_ASSESSED
+
+
+def test_an_older_ledger_missing_the_coverage_keys_still_compares():
+    """`--no-worse-than` has to work against a ledger written before the
+    fields it reads existed, or the gate cannot be adopted without first
+    throwing away every ledger already on disk."""
+    comparison = asr.compare_ledgers(
+        ledger_of(asr.STATUS_PARTIAL, 12, 20),
+        {"tool": asr.LEDGER_TOOL,
+         "entries": [{"key": "dependencies", "status": asr.STATUS_PARTIAL}]},
+        "p.json")
+    assert comparison.compared == 1
+    assert not comparison.degraded
+
+
+def test_the_comparison_says_nothing_about_findings():
+    """Whether a new CVE appeared is `coldlight baseline`'s question and it
+    already answers it. Two surfaces answering one question by different
+    means is how a report ends up contradicting itself."""
+    now = ledger_of(asr.STATUS_ASSESSED, 20, 20)
+    now.entries[0].findings = 99
+    comparison = asr.compare_ledgers(
+        now, earlier(asr.STATUS_ASSESSED, 20, 20), "p.json")
+    assert not comparison.degraded
+    assert "finding" not in json.dumps(comparison.to_dict()).lower()
+
+
+# ---- the rendering -------------------------------------------------------
+
+def degraded_pair():
+    return (ledger_of(asr.STATUS_PARTIAL, 12, 20),
+            earlier(asr.STATUS_ASSESSED, 20, 20))
+
+
+def test_the_text_report_names_how_many_classes_it_compared():
+    now, then = degraded_pair()
+    text = asr.text_ledger(now, asr.compare_ledgers(now, then, "p.json"))
+    assert "1 class(es)." in text
+    assert "WEAKER" in text
+
+
+def test_no_regression_is_never_claimed_without_its_denominator():
+    """A clean verdict over an unstated denominator is the exact shape of
+    claim this module exists to refuse, and the comparison is not exempt
+    from the rule it enforces on everything else."""
+    now = ledger_of(asr.STATUS_PARTIAL, 12, 20)
+    comparison = asr.compare_ledgers(
+        now, earlier(asr.STATUS_PARTIAL, 12, 20), "p.json")
+    text = asr.text_ledger(now, comparison)
+    assert "No class is weaker than it was, across the 1 compared." in text
+
+
+def test_an_uncomparable_class_is_never_counted_as_holding():
+    now = ledger_of(asr.STATUS_PARTIAL, 12, 20)
+    comparison = asr.compare_ledgers(
+        now, earlier(entries=[
+            {"key": "dependencies", "status": asr.STATUS_PARTIAL,
+             "checked": 12, "total": 20},
+            {"key": "sbom", "status": asr.STATUS_ASSESSED}]), "p.json")
+    text = asr.text_ledger(now, comparison)
+    assert "neither held nor improved" in text
+
+
+@pytest.mark.parametrize("render", ["text_ledger", "markdown_ledger"])
+def test_both_renderings_carry_every_regression(render):
+    now, then = degraded_pair()
+    comparison = asr.compare_ledgers(now, then, "p.json")
+    out = getattr(asr, render)(now, comparison)
+    for change in comparison.degraded:
+        assert change.detail in out
+    assert str(comparison.compared) in out
+
+
+def test_both_renderings_draw_the_comparison_from_one_writer():
+    """The defect the previous fix was about was one surface's logic written
+    twice and applied once. Two renderings of one verdict drift, and the half
+    that drifts is whichever one nobody reads in CI."""
+    import inspect
+
+    for fn in (asr.text_ledger, asr.markdown_ledger):
+        assert "_comparison_lines" in inspect.getsource(fn), fn.__name__
+
+
+@pytest.mark.parametrize("render", ["text_ledger", "markdown_ledger"])
+def test_the_renderings_still_take_a_ledger_alone(render, tmp_path):
+    """The comparison is optional, so every existing caller -- the engagement
+    report among them -- keeps working untouched."""
+    ledger = asr.build_ledger(artifacts(tmp_path, deps=deps_payload()))
+    out = getattr(asr, render)(ledger)
+    assert "Compared against" not in out
+    assert "Against the last assessment" not in out
+
+
+def test_the_json_comparison_carries_the_earlier_ledger_provenance():
+    """A gate's verdict is worth nothing without the thing it compared
+    against, and "it passed" six months after the fact needs the date."""
+    now, then = degraded_pair()
+    data = asr.compare_ledgers(now, then, "last-month.json").to_dict()
+    assert data["previous_path"] == "last-month.json"
+    assert data["previous_generated"] == "2026-10-25T00:00:00Z"
+    assert data["previous_source"] == "last month"
+    assert data["classes_compared"] == 1
+    assert len(data["degraded"]) == 1

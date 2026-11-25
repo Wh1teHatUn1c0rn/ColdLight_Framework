@@ -267,3 +267,114 @@ def test_ioc_import_fails_loudly_if_it_writes_a_pack_that_does_not_load(
     assert code == 2
     assert "does not load" in printed
     assert "bug in the importer" in printed
+# ---------------------------------------------------------------------------
+# assurance --no-worse-than: the exit codes CI depends on
+#
+# Three outcomes, and the difference between the last two is the point: a
+# comparison that found nothing wrong and a comparison that never ran must
+# not share an exit code.
+# ---------------------------------------------------------------------------
+
+def assurance_artifacts(tmp_path, name, checked, not_checked):
+    import json
+
+    out = tmp_path / name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "deps.json").write_text(json.dumps({
+        "findings": [], "packages_checked": checked,
+        "not_checked": not_checked,
+        "not_checked_reasons": ({"no exact version in the manifest to look up":
+                                 not_checked} if not_checked else {}),
+        "manifests_not_read": []}), encoding="utf-8")
+    return out
+
+
+def test_assurance_gate_passes_when_nothing_got_worse(tmp_path, capsys):
+    good = assurance_artifacts(tmp_path, "before", 20, 0)
+    ledger = tmp_path / "ledger.json"
+    assert run(["assurance", str(good), "--json", str(ledger)], capsys)[0] == 0
+    code, out = run(["assurance", str(good), "--no-worse-than",
+                     str(ledger)], capsys)
+    assert code == 0
+    assert "No class is weaker" in out
+
+
+def test_assurance_gate_fails_when_a_class_got_weaker(tmp_path, capsys):
+    ledger = tmp_path / "ledger.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "before", 20, 0)),
+         "--json", str(ledger)], capsys)
+    code, out = run(["assurance",
+                     str(assurance_artifacts(tmp_path, "after", 12, 8)),
+                     "--no-worse-than", str(ledger)], capsys)
+    assert code == 1
+    assert "FAIL" in out and "weaker" in out
+
+
+def test_an_unreadable_earlier_ledger_exits_two_not_one(tmp_path, capsys):
+    """2 is "the comparison did not run". 1 is "it ran and found a
+    regression". Collapsing them would let a CI job that can no longer find
+    its baseline read as a job that found rot -- or, far worse, the reverse
+    once somebody adds a retry on 1."""
+    wrong = tmp_path / "deps.json"
+    wrong.write_text('{"packages_checked": 12}', encoding="utf-8")
+    code, out = run(["assurance",
+                     str(assurance_artifacts(tmp_path, "now", 12, 8)),
+                     "--no-worse-than", str(wrong)], capsys)
+    assert code == 2
+    assert "not an assurance ledger" in out
+
+
+def test_both_gates_report_when_both_trip(tmp_path, capsys):
+    """Returning on the first gate would let an incompleteness hide a
+    regression, and the run where both trip is the one whose reader most
+    needs the two sentences."""
+    ledger = tmp_path / "ledger.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "before", 20, 0)),
+         "--json", str(ledger)], capsys)
+    code, out = run(["assurance",
+                     str(assurance_artifacts(tmp_path, "after", 12, 8)),
+                     "--no-worse-than", str(ledger),
+                     "--require-complete"], capsys)
+    assert code == 1
+    assert "not every check class in scope was examined" in out
+    assert "weaker than in" in out
+
+
+def test_the_written_ledger_carries_the_comparison(tmp_path, capsys):
+    import json
+
+    ledger = tmp_path / "ledger.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "before", 20, 0)),
+         "--json", str(ledger)], capsys)
+    out_path = tmp_path / "with-comparison.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "after", 12, 8)),
+         "--no-worse-than", str(ledger), "--json", str(out_path)], capsys)
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    assert data["comparison"]["classes_compared"]
+    assert data["comparison"]["degraded"][0]["key"] == "dependencies"
+
+
+@pytest.mark.parametrize("fmt", ["text", "md", "json"])
+def test_every_output_format_carries_the_comparison(tmp_path, fmt, capsys):
+    """One probe found this: both renderings are covered at module level, but
+    only the text one was reached through the command, so breaking the
+    markdown call site left the suite green. Markdown is the rendering that
+    goes into the engagement report."""
+    ledger = tmp_path / "ledger.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "before", 20, 0)),
+         "--json", str(ledger)], capsys)
+    code, out = run(["assurance",
+                     str(assurance_artifacts(tmp_path, "after", 12, 8)),
+                     "--no-worse-than", str(ledger), "--format", fmt], capsys)
+    assert code == 1
+    assert "status fell from ASSESSED to PARTIAL" in out
+
+
+def test_no_comparison_key_when_no_baseline_was_given(tmp_path, capsys):
+    import json
+
+    out_path = tmp_path / "plain.json"
+    run(["assurance", str(assurance_artifacts(tmp_path, "solo", 12, 8)),
+         "--json", str(out_path)], capsys)
+    assert "comparison" not in json.loads(
+        out_path.read_text(encoding="utf-8"))

@@ -1446,21 +1446,46 @@ def cmd_assurance(args: argparse.Namespace) -> int:
         print(f"error: {exc}")
         return 2
 
+    comparison = None
+    if args.no_worse_than:
+        # An unreadable or wrong-shaped earlier ledger exits 2, not 1: the
+        # comparison did not run, which is a different answer from the
+        # comparison having found nothing wrong.
+        try:
+            comparison = asr.compare_ledgers(
+                ledger, asr.load_ledger(args.no_worse_than),
+                args.no_worse_than)
+        except asr.AssuranceError as exc:
+            print(f"error: {exc}")
+            return 2
+
+    data = ledger.to_dict()
+    if comparison is not None:
+        data["comparison"] = comparison.to_dict()
+
     if args.format == "md":
-        print(asr.markdown_ledger(ledger))
+        print(asr.markdown_ledger(ledger, comparison))
     elif args.format == "json":
         import json
-        print(json.dumps(ledger.to_dict(), indent=2))
+        print(json.dumps(data, indent=2))
     else:
-        print(asr.text_ledger(ledger))
+        print(asr.text_ledger(ledger, comparison))
 
     if args.json:
-        _write_json(args.json, ledger.to_dict())
+        _write_json(args.json, data)
 
+    # Both gates are evaluated, and both print. Returning on the first would
+    # let an incompleteness hide a regression, and the run where both trip is
+    # the one whose reader most needs the two sentences.
+    failed = False
     if args.require_complete and [e for e in ledger.covered if not e.examined]:
         print("\nFAIL: not every check class in scope was examined.")
-        return 1
-    return 0
+        failed = True
+    if comparison is not None and comparison.degraded:
+        print(f"\nFAIL: {len(comparison.degraded)} check class(es) are "
+              f"weaker than in {args.no_worse_than}.")
+        failed = True
+    return 1 if failed else 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -2109,6 +2134,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_assurance.add_argument("--require-complete", action="store_true",
                              help="exit 1 if any in-scope class was not "
                                   "examined")
+    p_assurance.add_argument("--no-worse-than", default=None,
+                             metavar="LEDGER.json",
+                             help="exit 1 if any class is weaker than it was "
+                                  "in this earlier ledger (one written by "
+                                  "--json)")
     p_assurance.set_defaults(func=cmd_assurance)
 
     # --- verifiable results -----------------------------------------------

@@ -7,6 +7,111 @@ All notable changes to ColdLight. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **`npm-shrinkwrap.json` is read, and the precedence column finally does
+  its job.** The 443-entry shrinkwrap that the coverage fix taught the
+  scanner to *report* is now parsed: 442 packages where the `package.json`
+  beside it gave twelve, because a `package.json` names direct dependencies
+  at approximate versions while the lockfile beside it resolves the whole
+  transitive tree at exact ones. `parse_package_lock` needed no change —
+  npm's documentation states the two formats are identical, and the real
+  443-entry file parses with zero skips. The 443rd entry is the repository
+  root, which is not a dependency.
+  - **The precedence `int` in `MANIFESTS` was dead data.** It was declared
+    with the table and read nowhere: `_manifest_for` unpacked it as `_` and
+    dropped it. The actual rule was one hardcoded line discarding a
+    `package.json` whenever a `package-lock.json` sat beside it. That makes
+    three pieces of declared-and-never-read machinery in this codebase after
+    `unpinned_skipped` and `_STATUS_RANK`, and it is fixed the same way as
+    the last one: use what is already declared rather than add a second
+    mechanism beside it. Adding a format to the table now changes the
+    behaviour on its own, and a test fails if the rule names a filename.
+  - **npm's rule, verified against npm's documentation rather than
+    remembered:** *"If both `package-lock.json` and `npm-shrinkwrap.json`
+    are present in a package root, `npm-shrinkwrap.json` will be preferred
+    over the `package-lock.json` file."* So shrinkwrap outranks the
+    lockfile, which outranks `package.json`.
+  - **Precedence is grouped by ecosystem, not taken globally** — the case the
+    hardcoded line never had to consider. `go.mod` sits at precedence 2 and a
+    `package.json` at 1, so a single global maximum would read the `go.mod`
+    in a polyglot folder and silently drop the `package.json`. Precedence
+    only ever orders alternative spellings of the *same* answer.
+  - **`requirements*.txt` is deliberately outside this.** Two requirements
+    files are *additive*, not alternatives, so suppressing one would lose
+    real dependencies rather than duplicates. Nothing outside `MANIFESTS` is
+    a candidate for suppression, which also means a `package.json` beside a
+    `yarn.lock` is still read: the lockfile reports itself unread, and
+    dropping the one readable file because an unreadable one outranks it in
+    principle would discard the only dependency data there is.
+  - **A superseded file is dropped silently and is *not* reported as NOT
+    READ.** It was not skipped for want of a parser — a file resolving the
+    same tree more precisely was read in its place, so nothing was lost. The
+    two mechanisms are different sentences and the code says so.
+  - No two formats in one ecosystem may share a precedence, because a tie
+    would read both files and count every package in them twice. A test
+    asserts it over the table.
+- **The assurance ledger has a time axis: `assurance --no-worse-than`.** The
+  ledger could say whether a run was complete and never whether a run was
+  *weaker than the last one* — which is the question that catches rot. A
+  class falling from ASSESSED to PARTIAL because somebody added a
+  `pnpm-lock.yaml`, narrowed a scope file or let a credential expire reads as
+  an ordinary PARTIAL row to every reader who did not memorise last month's
+  report. `--require-complete` could not see it, because the run is complete;
+  it is just worse.
+
+  ```bash
+  coldlight assurance assessment/ --json ledger.json          # keep this month's
+  coldlight assurance assessment/ --no-worse-than ledger.json # exit 1 if weaker
+  ```
+
+  `_STATUS_RANK` had been declared in the module since it was written and
+  read exactly nowhere — the ordering a comparison needs, anticipated and
+  never built. It is what grades the statuses now, rather than a second copy
+  of the same idea.
+  - **Degradation is two things, and they read differently.** A status that
+    fell (ASSESSED to PARTIAL), and a status that *held* while the share of
+    units checked fell underneath it — PARTIAL at 12/20 and PARTIAL at 12/30
+    are the same row and the same work covering less of a bigger surface.
+  - **The share is compared, never the raw checked count.** The raw count
+    moves for innocent reasons in both directions: dropping five
+    dependencies lowers it, and a repository that doubled in size raises it
+    while coverage halves. Three of the eight cases in the test table exist
+    only to assert the gate stays *quiet* — on a surface that grew with
+    coverage held, on dependencies removed, on `1/2` against `2/4`. A gate
+    that goes red when a repository grows is a gate somebody switches off,
+    and a switched-off gate catches nothing.
+  - **One new unknown is a regression at any scale.** 12/20 to 12/21 fails.
+    The epsilon in the comparison is there for float representation only, not
+    as a "small enough to ignore" threshold: deciding which unknowns are too
+    small to mention is the reasoning this ledger exists to refuse.
+  - **A comparison that compared nothing can never read as a pass.** The
+    quiet failure: a `deps.json` passed by mistake parses as JSON, offers no
+    classes to compare, and would have reported no regressions about a file
+    that never held a ledger. The earlier file is validated on the `tool`
+    field it carries, zero comparable classes raises, and every rendering
+    quotes the number of classes it actually compared — *"No class is weaker
+    than it was, across the 17 compared."* A clean verdict over an unstated
+    denominator is the shape of claim this module exists to refuse, and a
+    comparison is not exempt from the rule it enforces on everything else.
+  - **Both directions of asymmetry are reported.** A class present now and
+    absent then, and a class present then with no row at all now. The second
+    is the dangerous one — such a row does not go red, the table simply gets
+    shorter — and the first draft of the comparison dropped it with no
+    `else`, the same shape as the bug the previous release fixed. Both report
+    as *uncomparable* rather than as regressions, because a class may have
+    been renamed or merged by a tool upgrade and a gate that fails on
+    upgrading is one that gets switched off; the wording carries the loss
+    instead, and such classes are named as "neither held nor improved".
+  - **Exit 2 is kept distinct from exit 1.** A comparison that could not run
+    is a different answer from one that ran and found a regression.
+    Collapsing them would let a CI job that lost its baseline read as a job
+    that found rot — or the reverse, the first time somebody adds a retry.
+  - **Both gates evaluate and both print.** `--require-complete` and
+    `--no-worse-than` together report two sentences, not one: returning on
+    the first would let an incompleteness hide a regression.
+  - Deliberately **not** about findings. Whether a new CVE appeared is
+    `coldlight baseline`'s question and it already answers it. This compares
+    only what was *looked at*. Two surfaces answering one question by
+    different means is how a report ends up contradicting itself.
 - **Every advisory in a report is one click from the database record it came
   from.** Grouped dependency findings used to render as a list of strings with
   the reference discarded: a real scan of a Next.js project put 29 of its 33
@@ -138,14 +243,14 @@ All notable changes to ColdLight. Format loosely follows
   data contains. Vendor bulletin paths vary too much to pattern-match without
   evidence, and a wrongly labelled advisory is worse than an unlabelled
   reference.
-- **Sixteen dependency formats are declared but not parsed.**
-  `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
-  `Gemfile.lock`, `pom.xml` and the rest now say they were not read; nothing
-  reads them. `npm-shrinkwrap.json` is the cheapest of these, since it is
-  `package-lock.json`'s format and `parse_package_lock` already handles it —
-  but npm ranks it *above* `package-lock.json`, so the two-way precedence
-  rule in `discover_manifests` has to become three-way first or a repository
-  carrying both would count every package twice.
+- **Fifteen dependency formats are declared but not parsed.**
+  `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `Gemfile.lock`, `pom.xml`
+  and the rest now say they were not read; nothing reads them. Unlike
+  `npm-shrinkwrap.json`, none of these shares a format with something
+  already parsed, so each needs a parser written against a specification
+  this project does not control — `yarn.lock` and `pnpm-lock.yaml` are
+  bespoke YAML-ish dialects, and the runtime is stdlib-only by design.
+  Declaring them unread is the honest answer until one is worth that.
 - **The lists hold only files whose sole purpose is declaring
   dependencies.** `pyproject.toml`, `Cargo.toml` and `build.gradle` are left
   off deliberately: they frequently carry nothing but build or tool

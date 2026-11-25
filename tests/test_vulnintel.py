@@ -155,16 +155,21 @@ def test_a_file_no_parser_covers_is_reported_not_dropped(tmp_path):
 
 
 def test_an_unread_file_is_reported_beside_a_readable_one(tmp_path):
-    """The measured case. A package.json gives twelve direct dependencies at
-    approximate versions; the npm-shrinkwrap.json beside it resolves four
-    hundred and forty-three. Letting the readable file stand as cover for the
-    unreadable one is how the first reported in place of the second."""
+    """The measured case, which was npm-shrinkwrap.json: a package.json gave
+    twelve direct dependencies at approximate versions while the shrinkwrap
+    beside it resolved four hundred and forty-three, and letting the readable
+    file stand as cover for the unreadable one is how the first came to be
+    reported in place of the second.
+
+    That file is parsed now, so the example here is a pnpm lockfile, which is
+    not. Keeping the original example would leave this passing while
+    asserting something about data the scanner can no longer produce."""
     (tmp_path / "package.json").write_text(
         json.dumps({"dependencies": {"a": "1.0.0"}}))
-    (tmp_path / "npm-shrinkwrap.json").write_text("{}")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     scan = vi.discover_manifests(tmp_path)
     assert [p.name for p, _e, _pa in scan.found] == ["package.json"]
-    assert [p.name for p, _e in scan.not_read] == ["npm-shrinkwrap.json"]
+    assert [p.name for p, _e in scan.not_read] == ["pnpm-lock.yaml"]
 
 
 def test_a_tree_of_only_unreadable_files_is_not_an_empty_scan(tmp_path):
@@ -1187,3 +1192,175 @@ def test_the_advisory_kind_has_a_place_in_the_priority_order():
     assert (vi.KIND_PRIORITY.index(vi.KIND_ADVISORY)
             < vi.KIND_PRIORITY.index(vi.KIND_ADVISORY_LIKELY)
             < vi.KIND_PRIORITY.index(vi.KIND_OTHER))
+# ---------------------------------------------------------------------------
+# npm-shrinkwrap.json, and the precedence column finally doing its job
+#
+# The int in MANIFESTS was declared with the table and read nowhere:
+# _manifest_for unpacks it as `_`. The real rule was one hardcoded line
+# dropping a package.json beside a package-lock.json, which is why the
+# ecosystem grouping below never had to exist until now.
+#
+# npm's own rule, quoted from npm's documentation rather than remembered:
+# "If both package-lock.json and npm-shrinkwrap.json are present in a package
+# root, npm-shrinkwrap.json will be preferred over the package-lock.json
+# file." The same page: shrinkwrap "is identical to package-lock.json".
+# ---------------------------------------------------------------------------
+
+def test_shrinkwrap_is_read_with_the_lockfile_parser():
+    """One parser for both, because npm documents the formats as identical.
+    A second parser would be a second thing to keep in step with npm."""
+    assert vi.MANIFESTS["npm-shrinkwrap.json"][1] is vi.parse_package_lock
+    assert vi.MANIFESTS["package-lock.json"][1] is vi.parse_package_lock
+
+
+def test_shrinkwrap_is_no_longer_reported_as_unread():
+    assert "npm-shrinkwrap.json" not in vi.UNPARSED_MANIFESTS
+    assert "npm-shrinkwrap.json" in vi.MANIFESTS
+
+
+@pytest.mark.parametrize("present,reads", [
+    (["npm-shrinkwrap.json", "package-lock.json", "package.json"],
+     ["npm-shrinkwrap.json"]),
+    (["npm-shrinkwrap.json", "package-lock.json"], ["npm-shrinkwrap.json"]),
+    (["npm-shrinkwrap.json", "package.json"], ["npm-shrinkwrap.json"]),
+    (["package-lock.json", "package.json"], ["package-lock.json"]),
+    (["package-lock.json"], ["package-lock.json"]),
+    (["package.json"], ["package.json"]),
+])
+def test_the_highest_npm_spelling_in_a_folder_wins(present, reads):
+    """A repository carrying two of these must not count every package
+    twice, and npm's preference decides which one is the answer."""
+    assert vi._superseded(present) == set(reads)
+
+
+def test_precedence_is_grouped_by_ecosystem_not_taken_globally():
+    """The case the hardcoded line never had to think about, and the one a
+    careless generalisation breaks: go.mod sits at precedence 2 and a
+    package.json at 1, so a single global maximum would read the go.mod in a
+    polyglot folder and silently drop the package.json. Precedence only ever
+    orders alternative spellings of the SAME answer."""
+    assert vi._superseded(["go.mod", "package.json"]) == {
+        "go.mod", "package.json"}
+    assert vi._superseded(
+        ["go.mod", "Cargo.lock", "package-lock.json", "package.json"]) == {
+        "go.mod", "Cargo.lock", "package-lock.json"}
+
+
+def test_requirements_files_are_additive_not_alternatives():
+    """requirements.txt and requirements-dev.txt are different dependency
+    sets, not two spellings of one. They are outside MANIFESTS and so never
+    candidates for suppression -- which is right for a different reason than
+    npm's: dropping one would lose real dependencies, not duplicates."""
+    folder = ["requirements.txt", "requirements-dev.txt", "package.json",
+              "package-lock.json"]
+    kept = vi._superseded(folder)
+    assert "requirements.txt" in kept and "requirements-dev.txt" in kept
+    assert "package.json" not in kept
+
+
+def test_a_file_the_table_does_not_know_is_never_superseded():
+    """A yarn project gets its package.json read for direct dependencies AND
+    its yarn.lock reported unread. Suppressing the readable file because an
+    unreadable one outranks it in principle would lose the only dependency
+    data available."""
+    assert vi._superseded(["yarn.lock", "package.json"]) == {
+        "yarn.lock", "package.json"}
+
+
+def test_no_two_manifests_in_one_ecosystem_share_a_precedence():
+    """A tie inside one ecosystem would keep both files and count every
+    package in them twice, which is the failure this column exists to stop.
+    Asserted over the table so a new format cannot be added at a level that
+    is already taken."""
+    seen: dict[tuple[str, int], str] = {}
+    for name, (eco, _parser, precedence) in vi.MANIFESTS.items():
+        key = (eco, precedence)
+        assert key not in seen, (name, seen.get(key), eco, precedence)
+        seen[key] = name
+
+
+def test_the_rule_reads_the_table_rather_than_naming_files():
+    """The column was dead data for as long as the rule was a hardcoded
+    filename. Adding a format to MANIFESTS has to change the behaviour on its
+    own, or the next format gets another hardcoded line."""
+    import inspect
+
+    source = inspect.getsource(vi._superseded)
+    assert "MANIFESTS" in source
+    for name in vi.MANIFESTS:
+        assert f'"{name}"' not in source, name
+
+
+def test_a_superseded_file_is_not_reported_as_unread(tmp_path):
+    """A package.json dropped because a lockfile beside it was read is not
+    an unread file: nothing was lost. A NOT READ line for it would spend the
+    one warning a reader is meant to trust."""
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"a": "1.0.0"}}))
+    (tmp_path / "npm-shrinkwrap.json").write_text(json.dumps(
+        {"lockfileVersion": 3, "packages": {
+            "node_modules/a": {"version": "1.0.0"}}}))
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _pa in scan.found] == ["npm-shrinkwrap.json"]
+    assert scan.not_read == []
+
+
+def test_a_shrinkwrap_resolves_the_whole_tree_not_the_direct_names(tmp_path):
+    """The measured point of the whole change. A package.json names the
+    direct dependencies at approximate versions; the shrinkwrap beside it
+    resolves every transitive one at an exact version. On a real repository
+    that was twelve against four hundred and forty-three."""
+    (tmp_path / "package.json").write_text(json.dumps(
+        {"dependencies": {"react": "^18"}}))
+    (tmp_path / "npm-shrinkwrap.json").write_text(json.dumps(
+        {"lockfileVersion": 3, "packages": {
+            "": {"name": "app"},
+            "node_modules/react": {"version": "18.3.1"},
+            "node_modules/loose-envify": {"version": "1.4.0"},
+            "node_modules/js-tokens": {"version": "4.0.0"}}}))
+    scan = vi.discover_manifests(tmp_path)
+    path, _eco, parser = scan.found[0]
+    skipped = []
+    packages = parser(path.read_text(encoding="utf-8"), skipped)
+    assert sorted(n for n, _v in packages) == [
+        "js-tokens", "loose-envify", "react"]
+    assert ("react", "18.3.1") in packages
+    assert skipped == []
+
+
+def test_a_v1_shrinkwrap_is_parsed_too(tmp_path):
+    """lockfileVersion 1 nests under "dependencies" instead of "packages".
+    parse_package_lock already handled both for package-lock.json, and the
+    formats being identical is exactly why it needs no second code path."""
+    (tmp_path / "npm-shrinkwrap.json").write_text(json.dumps(
+        {"lockfileVersion": 1, "dependencies": {
+            "react": {"version": "18.3.1"},
+            "js-tokens": {"version": "4.0.0"}}}))
+    scan = vi.discover_manifests(tmp_path)
+    path, eco, parser = scan.found[0]
+    assert eco == "npm"
+    packages = parser(path.read_text(encoding="utf-8"), [])
+    assert ("react", "18.3.1") in packages
+    assert len(packages) == 2
+
+
+def test_a_shrinkwrap_in_a_subfolder_is_found(tmp_path):
+    """The walk, not just the single-file path."""
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "npm-shrinkwrap.json").write_text(json.dumps(
+        {"lockfileVersion": 3,
+         "packages": {"node_modules/a": {"version": "1.0.0"}}}))
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _pa in scan.found] == ["npm-shrinkwrap.json"]
+
+
+def test_a_shrinkwrap_named_directly_is_read(tmp_path):
+    """discover_manifests takes a file as well as a tree, and that branch
+    has its own lookup."""
+    path = tmp_path / "npm-shrinkwrap.json"
+    path.write_text(json.dumps(
+        {"lockfileVersion": 3,
+         "packages": {"node_modules/a": {"version": "1.0.0"}}}))
+    scan = vi.discover_manifests(path)
+    assert [p.name for p, _e, _pa in scan.found] == ["npm-shrinkwrap.json"]
+    assert scan.not_read == []

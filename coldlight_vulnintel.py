@@ -964,6 +964,12 @@ OSV_ECOSYSTEMS = frozenset({
 # filename -> (OSV ecosystem, parser, precedence) -- higher precedence wins
 # when two manifests in the same folder describe the same thing.
 MANIFESTS: dict[str, tuple[str, object, int]] = {
+    # npm, highest first. npm's own rule, in npm's words: "If both
+    # package-lock.json and npm-shrinkwrap.json are present in a package
+    # root, npm-shrinkwrap.json will be preferred over the package-lock.json
+    # file." The same page states shrinkwrap "is identical to
+    # package-lock.json", which is why one parser serves both.
+    "npm-shrinkwrap.json": ("npm", parse_package_lock, 3),
     "package-lock.json": ("npm", parse_package_lock, 2),
     "package.json": ("npm", parse_package_json, 1),
     "go.mod": ("Go", parse_go_mod, 2),
@@ -987,7 +993,6 @@ MANIFESTS: dict[str, tuple[str, object, int]] = {
 UNPARSED_MANIFESTS: dict[str, str] = {
     "yarn.lock": "npm",
     "pnpm-lock.yaml": "npm",
-    "npm-shrinkwrap.json": "npm",
     "bun.lockb": "npm",
     "poetry.lock": "PyPI",
     "Pipfile.lock": "PyPI",
@@ -1039,26 +1044,69 @@ def discover_manifests(root: str | Path) -> ManifestScan:
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
         here = Path(dirpath)
 
-        # npm: prefer the lockfile over package.json in the same folder
-        names = set(filenames)
-        if "package-lock.json" in names:
-            names.discard("package.json")
+        names = _superseded(filenames)
 
         for name in sorted(names):
             entry = _manifest_for(here / name)
             if entry:
                 scan.found.append((here / name, *entry))
             elif name in UNPARSED_MANIFESTS:
-                # Reported even when a readable manifest sits beside it, and
-                # no precedence rule suppresses it. A package.json lists the
-                # direct dependencies at approximate versions; the lockfile
-                # next to it resolves the whole tree. Reading one is not
-                # reading the other, and letting the readable file stand as
-                # cover for the unreadable one is how twelve packages came to
-                # be reported in place of four hundred and forty-four.
+                # Reported even when a readable manifest sits beside it.
+                # A package.json lists the direct dependencies at approximate
+                # versions; a lockfile next to it resolves the whole tree.
+                # Reading one is not reading the other, and letting the
+                # readable file stand as cover for the unreadable one is how
+                # twelve packages came to be reported in place of four
+                # hundred and forty-four. That particular file --
+                # npm-shrinkwrap.json -- is parsed now and has moved to
+                # MANIFESTS; the fifteen still listed below have not, and
+                # the principle is theirs now.
+                #
+                # This is NOT the precedence rule above. That one drops a
+                # file because a better reading of the SAME tree was taken
+                # in its place, which is silent because nothing was lost.
+                # This one fires because nothing read the file at all.
                 scan.not_read.append((here / name, UNPARSED_MANIFESTS[name]))
 
     return scan
+
+
+def _superseded(names) -> set[str]:
+    """The filenames to read, with any a better file in the same folder
+    supersedes left out.
+
+    This is what the precedence column in MANIFESTS is for. It sat there
+    unread from the day the table was written -- `_manifest_for` unpacks it
+    as `_` -- while the actual rule was one hardcoded line dropping a
+    package.json whenever a package-lock.json sat beside it.
+
+    Grouped BY ECOSYSTEM, which the hardcoded line never had to think about:
+    go.mod sits at precedence 2 and a package.json at 1, so a global maximum
+    would read the go.mod in a polyglot folder and silently drop the
+    package.json. Precedence only ever orders alternative spellings of the
+    same answer.
+
+    A file outside MANIFESTS is never a candidate, which is what keeps
+    requirements*.txt safe -- and it must be, for a different reason than
+    npm's: two requirements files are ADDITIVE, not alternatives, and
+    dropping one would lose real dependencies rather than duplicate ones.
+
+    A superseded file is dropped silently and is NOT reported as unread. It
+    was not skipped for want of a parser; a file resolving the same tree
+    more precisely was read in its place. A NOT READ line for it would spend
+    the one warning a reader is meant to trust.
+    """
+    best: dict[str, int] = {}
+    for name in names:
+        entry = MANIFESTS.get(name)
+        if entry:
+            best[entry[0]] = max(best.get(entry[0], 0), entry[2])
+    keep = set()
+    for name in names:
+        entry = MANIFESTS.get(name)
+        if entry is None or entry[2] >= best[entry[0]]:
+            keep.add(name)
+    return keep
 
 
 def _manifest_for(path: Path) -> tuple[str, object] | None:

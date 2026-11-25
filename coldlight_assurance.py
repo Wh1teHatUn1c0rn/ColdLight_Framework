@@ -695,10 +695,277 @@ def build_from_run(run_result, out_dir: str | Path) -> Ledger:
 
 
 # ---------------------------------------------------------------------------
+# The time axis: this ledger against an earlier one
+# ---------------------------------------------------------------------------
+#
+# `--require-complete` asks one question: is this run complete? It cannot ask
+# the one that catches rot -- is this run WEAKER THAN THE LAST ONE? A class
+# that falls from ASSESSED to PARTIAL because someone added a pnpm-lock.yaml,
+# narrowed a scope file or let a credential expire reads as an ordinary
+# PARTIAL row to every reader who did not memorise last month's report. The
+# single-run ledger is honest about itself and cannot be honest about the run
+# before it.
+#
+# Deliberately NOT about findings. Whether a new CVE appeared is
+# `coldlight baseline`'s question and it already answers it. This compares
+# only what was LOOKED AT. Two surfaces answering the same question by
+# different means is how a report ends up contradicting itself.
+
+CHANGE_DEGRADED = "degraded"
+CHANGE_IMPROVED = "improved"
+CHANGE_UNCOMPARABLE = "uncomparable"
+
+# The `tool` field every ledger carries. Checked rather than trusted; see
+# load_ledger.
+LEDGER_TOOL = "coldlight assurance"
+
+# Shares are compared with an epsilon that exists only to stop float
+# representation noise (1/2 against 2/4) reading as movement. It is NOT a
+# "small enough to ignore" threshold: one component nobody can look up any
+# more is one component of new unknown, whether the denominator is twenty or
+# twenty thousand. Deciding which unknowns are too small to mention is the
+# reasoning this ledger exists to refuse.
+_SHARE_EPSILON = 1e-9
+
+
+@dataclass(frozen=True)
+class ClassChange:
+    """One check class's movement between two ledgers."""
+    key: str
+    label: str
+    kind: str
+    before: str
+    after: str
+    detail: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class LedgerComparison:
+    """What moved between an earlier ledger and this one.
+
+    `compared` is the number of classes that actually had a comparable
+    counterpart, and every rendering of this quotes it. "No regressions" over
+    an unstated denominator is the shape of claim this whole module exists to
+    refuse, and a comparison is not exempt from its own rule.
+    """
+    previous_path: str = ""
+    previous_generated: str = ""
+    previous_source: str = ""
+    compared: int = 0
+    changes: list[ClassChange] = field(default_factory=list)
+
+    def _of_kind(self, kind: str) -> list[ClassChange]:
+        return [c for c in self.changes if c.kind == kind]
+
+    @property
+    def degraded(self) -> list[ClassChange]:
+        return self._of_kind(CHANGE_DEGRADED)
+
+    @property
+    def improved(self) -> list[ClassChange]:
+        return self._of_kind(CHANGE_IMPROVED)
+
+    @property
+    def uncomparable(self) -> list[ClassChange]:
+        return self._of_kind(CHANGE_UNCOMPARABLE)
+
+    def to_dict(self) -> dict:
+        return {
+            "previous_path": self.previous_path,
+            "previous_generated": self.previous_generated,
+            "previous_source": self.previous_source,
+            "classes_compared": self.compared,
+            "degraded": [c.to_dict() for c in self.degraded],
+            "improved": [c.to_dict() for c in self.improved],
+            "uncomparable": [c.to_dict() for c in self.uncomparable],
+        }
+
+
+def load_ledger(path: str | Path) -> dict:
+    """Read a ledger this tool wrote earlier, and refuse anything else.
+
+    Validated on the `tool` field rather than trusted, because the failure
+    this guards is quiet: a deps.json or a run.json passed here by mistake
+    parses as JSON, yields no classes to compare, and would let the
+    comparison report no regressions about a file that never held a ledger.
+    A comparison that compared nothing must never read as a pass.
+    """
+    data = _load(Path(path))
+    found = data.get("tool")
+    if found != LEDGER_TOOL:
+        raise AssuranceError(
+            f"{path}: not an assurance ledger -- its \"tool\" field says "
+            f"{found!r}, expected {LEDGER_TOOL!r}. Write one with "
+            f"`coldlight assurance --json LEDGER.json`.")
+    if not isinstance(data.get("entries"), list):
+        raise AssuranceError(
+            f"{path}: an assurance ledger, but it carries no \"entries\" "
+            f"list to compare against.")
+    return data
+
+
+def _share(checked, total) -> float | None:
+    """checked/total, or None when the pair cannot carry a share.
+
+    bool is an int in Python and `True/2` would be a share of 0.5, so the
+    type test excludes it rather than trusting the file's shape.
+    """
+    if isinstance(checked, bool) or isinstance(total, bool):
+        return None
+    if not isinstance(checked, int) or not isinstance(total, int):
+        return None
+    if total <= 0 or checked < 0:
+        return None
+    return checked / total
+
+
+def compare_ledgers(current: Ledger, previous: dict,
+                    previous_path: str = "") -> LedgerComparison:
+    """Compare this ledger against one written earlier.
+
+    Degradation is two different things, kept apart because they read
+    differently to the person holding the report:
+
+      * a status that fell -- ASSESSED to PARTIAL, PARTIAL to NOT ASSESSED;
+      * a status that held while the SHARE of units checked fell. PARTIAL at
+        12/20 and PARTIAL at 12/30 are the same row and the same work
+        covering less of a bigger surface.
+
+    The share is compared rather than the raw checked count, because the raw
+    count moves for innocent reasons in both directions: dropping five
+    dependencies lowers it, and a repository that doubled in size raises it
+    while coverage halves. The share is the only form of the question that
+    the surface changing size underneath it does not confound.
+    """
+    comparison = LedgerComparison(
+        previous_path=str(previous_path),
+        previous_generated=str(previous.get("generated") or ""),
+        previous_source=str(previous.get("source") or ""))
+
+    before: dict[str, dict] = {}
+    for item in previous.get("entries") or []:
+        if isinstance(item, dict) and item.get("key"):
+            before[str(item["key"])] = item
+
+    for entry in current.entries:
+        old = before.get(entry.key)
+        if old is None:
+            # Present now, absent then: two tool versions with different
+            # class lists. Reported rather than skipped, so a class that
+            # appeared cannot pass for one that was compared and held.
+            comparison.changes.append(ClassChange(
+                key=entry.key, label=entry.label, kind=CHANGE_UNCOMPARABLE,
+                before="", after=entry.status,
+                detail="absent from the earlier ledger"))
+            continue
+
+        was = str(old.get("status") or "")
+        if was not in _STATUS_RANK:
+            comparison.changes.append(ClassChange(
+                key=entry.key, label=entry.label, kind=CHANGE_UNCOMPARABLE,
+                before=was, after=entry.status,
+                detail=f"the earlier ledger's status {was!r} is not one this "
+                       f"version recognises"))
+            continue
+
+        comparison.compared += 1
+        then_rank, now_rank = _STATUS_RANK[was], _STATUS_RANK[entry.status]
+        if now_rank != then_rank:
+            comparison.changes.append(ClassChange(
+                key=entry.key, label=entry.label,
+                kind=(CHANGE_DEGRADED if now_rank < then_rank
+                      else CHANGE_IMPROVED),
+                before=was, after=entry.status,
+                detail=f"status {'fell' if now_rank < then_rank else 'rose'} "
+                       f"from {was} to {entry.status}"))
+            continue
+
+        # Status held. Did the share of units checked move under it?
+        then_share = _share(old.get("checked"), old.get("total"))
+        now_share = _share(entry.checked, entry.total)
+        if then_share is None or now_share is None:
+            continue
+        if abs(now_share - then_share) <= _SHARE_EPSILON:
+            continue
+        fell = now_share < then_share
+        comparison.changes.append(ClassChange(
+            key=entry.key, label=entry.label,
+            kind=CHANGE_DEGRADED if fell else CHANGE_IMPROVED,
+            before=was, after=entry.status,
+            detail=f"coverage {'fell' if fell else 'rose'} from "
+                   f"{old.get('checked')}/{old.get('total')} to "
+                   f"{entry.checked}/{entry.total} "
+                   f"({100 * then_share:.0f}% to {100 * now_share:.0f}%)"))
+
+    # The other direction: a class the earlier ledger had and this version
+    # has no row for. Walking only current.entries left this to fall out with
+    # no else -- the same shape as the bug this module's last fix was about.
+    # It is the more dangerous of the two, because such a row does not go
+    # red: the table simply gets shorter, and two reports read side by side
+    # show nothing at all.
+    live = {e.key for e in current.entries}
+    for key, old in before.items():
+        if key in live:
+            continue
+        comparison.changes.append(ClassChange(
+            key=key, label=str(old.get("label") or key),
+            kind=CHANGE_UNCOMPARABLE, before=str(old.get("status") or ""),
+            after="",
+            detail="the earlier ledger carried this class and this version "
+                   "has no row for it at all"))
+
+    if not comparison.compared:
+        raise AssuranceError(
+            f"{previous_path or 'the earlier ledger'}: not one check class "
+            f"could be compared against it. Reporting no regressions from "
+            f"that would be a false pass.")
+    return comparison
+
+
+def _comparison_lines(comparison: LedgerComparison) -> list[str]:
+    """The comparison as text, shared by both renderings.
+
+    One writer, for the reason the dependency and SBOM rows now share one
+    coverage reader: the same verdict rendered twice drifts, and the half
+    that drifts is whichever one nobody reads in CI.
+    """
+    out: list[str] = []
+    when = comparison.previous_generated or "undated"
+    where = comparison.previous_path or "an earlier ledger"
+    out.append(f"Compared against {where} ({when}): "
+               f"{comparison.compared} class(es).")
+    if comparison.degraded:
+        out.append("")
+        out.append(f"!! {len(comparison.degraded)} class(es) are WEAKER than "
+                   f"they were. Less is known now than was known then:")
+        for change in comparison.degraded:
+            out.append(f"   - {change.label}: {change.detail}")
+    else:
+        out.append(f"No class is weaker than it was, across the "
+                   f"{comparison.compared} compared.")
+    if comparison.improved:
+        out.append("")
+        out.append("Stronger than before:")
+        for change in comparison.improved:
+            out.append(f"   - {change.label}: {change.detail}")
+    if comparison.uncomparable:
+        out.append("")
+        out.append(f"{len(comparison.uncomparable)} class(es) could not be "
+                   f"compared at all, and are neither held nor improved:")
+        for change in comparison.uncomparable:
+            out.append(f"   - {change.label}: {change.detail}")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 
-def text_ledger(ledger: Ledger) -> str:
+def text_ledger(ledger: Ledger,
+                comparison: LedgerComparison | None = None) -> str:
     out: list[str] = []
     out.append("=" * 72)
     out.append("ASSURANCE LEDGER — what was assessed, and what nobody looked at")
@@ -756,10 +1023,16 @@ def text_ledger(ledger: Ledger) -> str:
         for entry in notes:
             out.append(f"   - {entry.label}: {entry.note}")
 
+    if comparison is not None:
+        out.append("")
+        out.append("-" * 72)
+        out.extend(_comparison_lines(comparison))
+
     return "\n".join(out)
 
 
-def markdown_ledger(ledger: Ledger) -> str:
+def markdown_ledger(ledger: Ledger,
+                    comparison: LedgerComparison | None = None) -> str:
     out: list[str] = []
     out.append("## Assurance ledger")
     out.append("")
@@ -785,6 +1058,18 @@ def markdown_ledger(ledger: Ledger) -> str:
                    f"unit(s) checked. This is **not** an overall coverage "
                    f"figure — the denominator counts only what was examined.")
     out.append("")
+
+    if comparison is not None:
+        out.append("### Against the last assessment")
+        out.append("")
+        for line in _comparison_lines(comparison):
+            if line.startswith("   - "):
+                out.append(f"- {line[5:]}")
+            elif line.startswith("!! "):
+                out.append(f"**{line[3:]}**")
+            else:
+                out.append(line)
+        out.append("")
 
     unexamined = [e for e in ledger.covered if not e.examined]
     if unexamined:

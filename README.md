@@ -479,7 +479,26 @@ simply be narrow. This makes that the headline artifact.
 ```bash
 coldlight assurance assessment/              # or it prints automatically after `assess`
 coldlight assurance assessment/ --require-complete   # exit 1 if a class went unexamined
+coldlight assurance assessment/ --json ledger.json   # keep this run's ledger
+coldlight assurance assessment/ --no-worse-than ledger.json   # exit 1 if weaker than it
 ```
+
+> **A ledger can also be compared against an earlier one.**
+> `--require-complete` asks whether *this* run is complete. It cannot ask
+> whether this run is **weaker than the last one**, which is the question
+> that catches rot: a class falling from ASSESSED to PARTIAL because someone
+> added a `pnpm-lock.yaml` or let a credential expire reads as an ordinary
+> PARTIAL row to anyone who did not memorise last month's report.
+> `--no-worse-than` fails on a status that fell, and on a status that *held*
+> while the share of units checked fell under it — 12/20 to 12/30 is the same
+> work covering less of a bigger surface. It compares the **share**, not the
+> raw count, so removing dependencies and growing the codebase with coverage
+> intact both stay green: a gate that fires on healthy growth is a gate that
+> gets switched off. One genuinely new unknown does fail it, at any scale.
+> A file that is not a ledger is refused outright, zero comparable classes
+> raises rather than passing, and every rendering quotes how many classes it
+> actually compared — because a clean verdict over an unstated denominator is
+> the one thing this ledger exists to refuse.
 
 ```
 ASSURANCE LEDGER — what was assessed, and what nobody looked at
@@ -893,23 +912,28 @@ python coldlight.py scan deps . --fail-on high          # exit 1 if anything >= 
 python coldlight.py scan deps . --enrich                # fill in CVSS/CWE from NVD (slower)
 ```
 
-Understands `requirements*.txt`, `package-lock.json`, `package.json`, `go.mod`
-and `Cargo.lock`; skips vendored trees (`node_modules`, `.venv`, …) and de-dupes
-the same package across manifests. Findings sort **KEV first**, then by severity,
+Understands `requirements*.txt`, `npm-shrinkwrap.json`,
+`package-lock.json`, `package.json`, `go.mod` and `Cargo.lock`; skips vendored
+trees (`node_modules`, `.venv`, …) and de-dupes the same package across
+manifests. Where a folder holds more than one npm spelling, the one npm itself
+prefers wins — shrinkwrap, then `package-lock.json`, then `package.json` — so
+a repository carrying two of them is read once, not twice. Findings sort **KEV first**, then by severity,
 then CVSS. Output shows the fixed version for each one.
 
 > **Nothing is dropped quietly here either.** A dependency file in a format
-> with no parser — `yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`,
-> `poetry.lock`, `Gemfile.lock`, `pom.xml` and ten more — is reported as
-> **NOT READ**, and a dependency the manifest names without pinning (`^18`,
-> `>=2.0`, `latest`, a git URL) is reported as **NOT CHECKED**. Both make the
-> `assurance` row **PARTIAL** rather than ASSESSED. Measured on a real
-> Next.js repository: 12 of 20 declared packages checked, eight unpinned, and
-> a 443-package `npm-shrinkwrap.json` that no parser covers — where the same
-> scan previously reported *12 checked, 0 not checked* and a fully assessed
-> surface. Files and components are counted separately: an unread lockfile
-> never enters the `12 of 20`, because how many packages it holds is unknown
-> until something reads it.
+> with no parser — `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
+> `Gemfile.lock`, `pom.xml` and ten more — is reported as **NOT READ**, and a
+> dependency the manifest names without pinning (`^18`, `>=2.0`, `latest`, a
+> git URL) is reported as **NOT CHECKED**. Both make the `assurance` row
+> **PARTIAL** rather than ASSESSED. Files and components are counted
+> separately: an unread lockfile never enters the component ratio, because
+> how many packages it holds is unknown until something reads it.
+>
+> Measured on a real Next.js repository, which is also where this came from:
+> the scan reported *12 checked, 0 not checked* and a fully assessed surface,
+> with eight unpinned dependencies and a 443-entry `npm-shrinkwrap.json`
+> silently dropped. It reported 12 of 20 once the gap was made visible, and
+> reads **442 packages** now that the shrinkwrap is parsed.
 
 ### SBOM scanning (assess something you didn't build)
 
