@@ -111,6 +111,13 @@ class VectorCoverage:
     technique_ids: tuple[str, ...]
     telemetry: tuple[DataSource, ...]
     gaps: tuple[str, ...] = ()
+    # The one source that MUST see a hit on this vector, on a managed host,
+    # with default settings. Its job is to tell a detection gap from an
+    # instrumentation failure: if even this saw nothing, the exercise proves
+    # nothing about detection. Empty where no such source exists -- a link
+    # or a QR code can be opened on a personal device over cellular, where
+    # silence is the expected result and not a finding.
+    control: str = ""
 
     @property
     def techniques(self) -> list[Technique]:
@@ -122,6 +129,10 @@ VECTORS: dict[str, VectorCoverage] = {
         vector="usb",
         label="USB drop (found-drive)",
         technique_ids=("T1091", "T1204.002", "T1071.001"),
+        # The payload runs ON a managed host, so process creation is
+        # unmissable there: the source below is on by default and the
+        # telemetry list calls it "the strongest single signal".
+        control="Sysmon EID 1 (ProcessCreate)",
         telemetry=(
             DataSource("windows", "Sysmon EID 1 (ProcessCreate)",
                        "Image path on a non-system drive letter; parent is "
@@ -285,6 +296,12 @@ class SigmaRule:
     level: str                        # informational|low|medium|high|critical
     status: str = "experimental"
     extra_references: tuple[str, ...] = ()
+    # The telemetry this rule needs, by DataSource.source. Declared rather
+    # than derived: `logsource` is Sigma's taxonomy and DataSource.source is
+    # prose, nothing maps one to the other, and guessing would be the kind
+    # of inference this project refuses. A test fails if a name here does
+    # not resolve to a declared source.
+    requires: tuple[str, ...] = ()
 
     @property
     def tags(self) -> list[str]:
@@ -333,6 +350,7 @@ def generic_rules() -> list[SigmaRule]:
         SigmaRule(
             rule_id="8f4b1d2e-5c7a-4e39-9b61-0a2d7c4f1e80",
             filename="proc_exec_from_removable_media.yml",
+            requires=("Sysmon EID 1 (ProcessCreate)",),
             title="Executable Launched From Removable Media By A User",
             description=(
                 "Detects a process whose image lives on a non-system drive "
@@ -364,6 +382,7 @@ def generic_rules() -> list[SigmaRule]:
         SigmaRule(
             rule_id="c2a79e14-6b3d-4f58-8e0c-91d5a7b26f43",
             filename="net_conn_from_removable_media.yml",
+            requires=("Sysmon EID 3 (NetworkConnect)",),
             title="Outbound Connection From A Binary On Removable Media",
             description=(
                 "Detects a process running from removable media initiating an "
@@ -389,6 +408,7 @@ def generic_rules() -> list[SigmaRule]:
         SigmaRule(
             rule_id="5d6e8b03-9f21-4a7c-b8d4-3e1c0f5a92b7",
             filename="usb_mass_storage_device_arrival.yml",
+            requires=("Security 6416 (new external device)",),
             title="New Removable Storage Device Recognised",
             description=(
                 "Device-arrival events for removable storage. On its own this "
@@ -416,6 +436,8 @@ def generic_rules() -> list[SigmaRule]:
         SigmaRule(
             rule_id="a1c93f76-2d48-4b50-8f6e-7b05d2e4c198",
             filename="usb_device_arrival_driverframeworks.yml",
+            requires=("Microsoft-Windows-DriverFrameworks-UserMode EID "
+                      "2003/2100/2102",),
             title="USB Device Arrival (DriverFrameworks-UserMode)",
             description=(
                 "Device arrival and removal timing from the "
@@ -454,6 +476,7 @@ def campaign_rules(cfg) -> list[SigmaRule]:
         rules.append(SigmaRule(
             rule_id="e7b24a90-3c15-4d6f-9a82-5f0e1b7c3d46",
             filename="campaign_lure_execution.yml",
+            requires=("Sysmon EID 1 (ProcessCreate)",),
             title=f"ColdLight Awareness Lure Executed ({lure})",
             description=(
                 f"Detects execution of the specific lure filename used by "
@@ -478,6 +501,7 @@ def campaign_rules(cfg) -> list[SigmaRule]:
         rules.append(SigmaRule(
             rule_id="b93d5c81-7e04-42af-8c19-6d2b0a4f7e35",
             filename="campaign_landing_page_access.yml",
+            requires=("Web proxy / secure web gateway",),
             title=f"ColdLight Awareness Landing Page Accessed ({host})",
             description=(
                 "Detects access to the awareness landing page / collector for "
@@ -521,25 +545,134 @@ def generate_rules(cfg=None) -> list[SigmaRule]:
 # ATT&CK Navigator layer
 # ---------------------------------------------------------------------------
 
-def navigator_layer(name: str = "ColdLight awareness-test coverage") -> dict:
-    """An ATT&CK Navigator layer (v4.5) highlighting what ColdLight exercises."""
+# Techniques with no recorded outcome are painted this, off the gradient
+# entirely. Unknown is not a point on the detected-to-undetected scale, and
+# a grey tile beside a red one is the difference between "nobody looked" and
+# "nobody caught it" -- which is the distinction this whole tool exists to
+# keep. A dark score of 0 would have read as a measured failure.
+UNKNOWN_COLOR = "#8e8e8e"
+
+
+def _technique_outcomes(data: dict) -> dict[str, VectorOutcome]:
+    """Recorded outcomes rolled up per ATT&CK technique.
+
+    A technique is exercised by more than one vector, so its outcomes are
+    every hit on every vector that claims it. A hit therefore counts toward
+    each of its vector's techniques, which is right for a detection layer:
+    the question per tile is "when this technique was exercised, was it
+    caught", and every such hit is evidence.
+    """
+    rolled: dict[str, VectorOutcome] = {}
+    for vector, outcome in by_vector(data).items():
+        coverage = VECTORS.get(vector)
+        if coverage is None:
+            continue
+        for tid in coverage.technique_ids:
+            entry = rolled.setdefault(tid, VectorOutcome(
+                vector=tid, label=TECHNIQUES[tid].name
+                if tid in TECHNIQUES else tid))
+            entry.total += outcome.total
+            entry.unanswered += outcome.unanswered
+            for answer, count in outcome.counts.items():
+                entry.counts[answer] = entry.counts.get(answer, 0) + count
+    return rolled
+
+
+def navigator_layer(name: str | None = None, outcomes: dict | None = None
+                    ) -> dict:
+    """An ATT&CK Navigator layer (v4.5).
+
+    Two layers, not one, because they answer different questions and a
+    reader cannot tell them apart from the picture alone:
+
+      * without `outcomes` -- what ColdLight EXERCISES. Every technique it
+        touches scores 100, which is a claim about this tool and not about
+        anybody's detection.
+      * with `outcomes` -- what was CAUGHT, scored by the share of answered
+        hits that alerted, with techniques nobody recorded an outcome for
+        painted off the gradient in grey.
+
+    The second is the one worth putting in a report, and it only became
+    possible once outcomes could be read back in.
+    """
+    measured = _technique_outcomes(outcomes) if outcomes else {}
     techniques = []
     for tid, tech in TECHNIQUES.items():
         vectors = [v.label for v in VECTORS.values() if tid in v.technique_ids]
-        techniques.append({
+        entry: dict = {
             "techniqueID": tid,
-            "score": 100,
             "enabled": True,
-            "comment": f"{tech.exercised} Vectors: {', '.join(vectors)}."
-                       + (f" Not exercised: {tech.not_exercised}"
-                          if tech.not_exercised else ""),
             "metadata": [
                 {"name": "ColdLight vectors", "value": ", ".join(vectors)},
             ],
-        })
+        }
+        if outcomes is None:
+            entry["score"] = 100
+            entry["comment"] = (
+                f"{tech.exercised} Vectors: {', '.join(vectors)}."
+                + (f" Not exercised: {tech.not_exercised}"
+                   if tech.not_exercised else ""))
+        else:
+            seen = measured.get(tid)
+            if seen is None or not seen.answered:
+                # No score at all, and an explicit colour. Scoring this 0
+                # would put "nobody checked" at the same place on the
+                # gradient as "nobody caught it".
+                entry["color"] = UNKNOWN_COLOR
+                entry["comment"] = (
+                    "exercised, but no outcome was recorded for it, so "
+                    "nothing is established about detection here either way"
+                    + (f" ({seen.total} hit(s) unanswered)" if seen else ""))
+            else:
+                entry["score"] = round(100 * seen.alerted / seen.answered)
+                entry["comment"] = (
+                    f"{seen.alerted} of {seen.answered} answered hit(s) "
+                    f"alerted; {seen.counts.get(OUTCOME_LOGGED, 0)} logged "
+                    f"without an alert, "
+                    f"{seen.counts.get(OUTCOME_NO_TELEMETRY, 0)} with no "
+                    f"telemetry at all"
+                    + (f". {seen.unanswered} hit(s) not yet checked"
+                       if seen.unanswered else ""))
+                entry["metadata"].append(
+                    {"name": "answered hits", "value": str(seen.answered)})
+        techniques.append(entry)
+
+    if outcomes is not None:
+        return {
+            "name": name or "ColdLight measured detection",
+            "versions": {
+                "attack": ATTACK_VERSION,
+                "navigator": "4.9.0",
+                "layer": "4.5",
+            },
+            "domain": "enterprise-attack",
+            "description": (
+                "What was actually CAUGHT, not what was exercised. Scored by "
+                "the share of answered hits that reached a human. Grey means "
+                "no outcome was recorded, which is not the same as a miss."
+            ),
+            "techniques": techniques,
+            "gradient": {
+                # Low is bad here, so low is red. The exercise layer's
+                # gradient runs the other way because high means "we do
+                # this", and handing a reader two layers whose colours mean
+                # opposite things is worse than handing them one.
+                "colors": ["#ce232e", "#f0c419", "#1e7b3c"],
+                "minValue": 0,
+                "maxValue": 100,
+            },
+            "legendItems": [
+                {"label": "every answered hit alerted", "color": "#1e7b3c"},
+                {"label": "some alerted", "color": "#f0c419"},
+                {"label": "none alerted", "color": "#ce232e"},
+                {"label": "no outcome recorded", "color": UNKNOWN_COLOR},
+            ],
+            "sorting": 0,
+            "hideDisabled": True,
+        }
 
     return {
-        "name": name,
+        "name": name or "ColdLight awareness-test coverage",
         "versions": {
             "attack": ATTACK_VERSION,
             "navigator": "4.9.0",
@@ -549,7 +682,9 @@ def navigator_layer(name: str = "ColdLight awareness-test coverage") -> dict:
         "description": (
             "Techniques exercised by ColdLight awareness testing, with a benign "
             "payload. Covers delivery and user execution only -- no "
-            "post-exploitation."
+            "post-exploitation. This says what was ATTEMPTED and nothing "
+            "about whether anyone detected it: for that, record outcomes and "
+            "render the measured layer instead."
         ),
         "techniques": techniques,
         "gradient": {
@@ -908,6 +1043,11 @@ def outcome_skeleton(hits: list[dict], cfg=None) -> dict:
             "look_for": hit_search_hints(hit),
             # The one field to fill in. null means nobody has answered yet.
             "outcome": None,
+            # Optional, and only meaningful on an `alerted` row: when the
+            # alert actually fired. Filling it in is what makes a measured
+            # time-to-detect possible; leaving it blank costs nothing but
+            # that one figure.
+            "alerted_at": None,
             "notes": "",
         })
     return {
@@ -920,7 +1060,9 @@ def outcome_skeleton(hits: list[dict], cfg=None) -> dict:
                                       for a in ANSWERS)
             + '. Leave it null if you have not checked yet -- null is not an '
               'answer, and a row left null keeps this class off ASSESSED '
-              'rather than counting as clean.'),
+              'rather than counting as clean. On an "alerted" row you may '
+              'also set "alerted_at" to when the alert fired, which is what '
+              'makes a measured time-to-detect possible.'),
         "rows": rows,
     }
 
@@ -1060,6 +1202,954 @@ def outcome_report(summary: OutcomeSummary) -> str:
     return "\n".join(out)
 
 
-def navigator_json(name: str | None = None) -> str:
-    layer = navigator_layer(name) if name else navigator_layer()
-    return json.dumps(layer, indent=2)
+# ---------------------------------------------------------------------------
+# Detection decay: this exercise against the last one
+# ---------------------------------------------------------------------------
+#
+# A rule tuned away after a noisy week, a log source that stopped shipping
+# after a migration, an EDR policy changed by someone who did not know what
+# depended on it. Detection content rots quietly and the organisation finds
+# out during an incident.
+#
+# Two signals, because they survive different sample sizes:
+#
+#   * BEST ACHIEVED -- the vector used to produce at least one `alerted` and
+#     now produces none. Robust with four hits, which is what a real
+#     engagement has, and the signal worth gating on.
+#   * RATE -- the share of answered hits that alerted. Only offered when
+#     both sides clear MIN_RATE_SAMPLE, because comparing one-in-three to
+#     one-in-four is comparing noise.
+#
+# Shares, never counts: a quarter with twice the hits and twice the alerts
+# has not got worse, and a gate that says otherwise gets switched off.
+
+DECAY_REGRESSED = "regressed"
+DECAY_IMPROVED = "improved"
+DECAY_HELD = "held"
+DECAY_UNCOMPARABLE = "uncomparable"
+
+# Float-representation noise only, exactly as in the assurance ledger's
+# comparison. Not a "close enough" threshold.
+_RATE_EPSILON = 1e-9
+
+
+@dataclass(frozen=True)
+class VectorDrift:
+    vector: str
+    label: str
+    verdict: str
+    detail: str
+
+    def to_dict(self) -> dict:
+        return {"vector": self.vector, "label": self.label,
+                "verdict": self.verdict, "detail": self.detail}
+
+
+def _best_achieved(outcome: VectorOutcome) -> int | None:
+    """The rank of the best outcome any answered hit reached, or None."""
+    ranks = [_ANSWER_RANK[a] for a in ANSWERS if outcome.counts.get(a)]
+    return max(ranks) if ranks else None
+
+
+def _name_of_rank(rank: int) -> str:
+    for answer, value in _ANSWER_RANK.items():
+        if value == rank:
+            return answer
+    return "?"
+
+
+def compare_outcomes(data: dict, previous: dict) -> list[VectorDrift]:
+    """This exercise's outcomes against an earlier exercise's.
+
+    Keyed on vector, not run_id: the hits are different hits. A vector
+    present on one side only is uncomparable and says so, rather than being
+    dropped -- a vector that stopped being exercised is not a vector that
+    held.
+    """
+    now = by_vector(data)
+    then = by_vector(previous)
+    out: list[VectorDrift] = []
+
+    for vector in sorted(set(now) | set(then)):
+        coverage = VECTORS.get(vector)
+        label = coverage.label if coverage else vector
+        before, after = then.get(vector), now.get(vector)
+
+        if before is None or not before.answered:
+            out.append(VectorDrift(
+                vector, label, DECAY_UNCOMPARABLE,
+                "no answered outcome for this vector in the earlier sheet"))
+            continue
+        if after is None or not after.answered:
+            out.append(VectorDrift(
+                vector, label, DECAY_UNCOMPARABLE,
+                "exercised before, but no answered outcome this time -- a "
+                "vector that stopped being checked is not one that held"))
+            continue
+
+        was, is_now = _best_achieved(before), _best_achieved(after)
+        if was is not None and is_now is not None and is_now != was:
+            fell = is_now < was
+            out.append(VectorDrift(
+                vector, label,
+                DECAY_REGRESSED if fell else DECAY_IMPROVED,
+                f"best outcome {'fell' if fell else 'rose'} from "
+                f"{_name_of_rank(was)} to {_name_of_rank(is_now)}"))
+            continue
+
+        # The best achieved held. Did the share that reached it move?
+        before_rate, after_rate = before.alerted_rate, after.alerted_rate
+        if before_rate is None or after_rate is None:
+            out.append(VectorDrift(
+                vector, label, DECAY_HELD,
+                f"best outcome held at {_name_of_rank(is_now)}; too few "
+                f"answered hits on one side to compare rates "
+                f"({before.answered} then, {after.answered} now, "
+                f"{MIN_RATE_SAMPLE} needed)"))
+            continue
+        if abs(after_rate - before_rate) <= _RATE_EPSILON:
+            out.append(VectorDrift(
+                vector, label, DECAY_HELD,
+                f"alert rate held at {100 * after_rate:.0f}% of "
+                f"{after.answered} answered hit(s)"))
+            continue
+        fell = after_rate < before_rate
+        out.append(VectorDrift(
+            vector, label,
+            DECAY_REGRESSED if fell else DECAY_IMPROVED,
+            f"alert rate {'fell' if fell else 'rose'} from "
+            f"{100 * before_rate:.0f}% of {before.answered} to "
+            f"{100 * after_rate:.0f}% of {after.answered} answered hit(s)"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Predicted against measured: the overconfidence delta
+# ---------------------------------------------------------------------------
+#
+# Asked before the exercise, answered after it. Nobody does this
+# systematically, and it is the one figure that changes a conversation: a
+# team that expected to alert on every USB run and alerted on one in four
+# learns something no finding list conveys.
+#
+# A prediction uses the SAME three words as an outcome, because a prediction
+# is an outcome stated early. Two scales would need a mapping between them,
+# and the mapping would be where the argument went.
+
+PREDICTIONS_ARTIFACT = "coldlight detection predictions"
+
+# How the three answers rank against each other, worst first. The ONLY
+# ordering in this module, used for both prediction and measurement.
+_ANSWER_RANK = {OUTCOME_NO_TELEMETRY: 0, OUTCOME_LOGGED: 1,
+                OUTCOME_ALERTED: 2}
+
+DELTA_MET = "met"
+DELTA_BEATEN = "beaten"
+DELTA_PARTLY = "partly_met"
+DELTA_OVERCONFIDENT = "overconfident"
+DELTA_UNPREDICTED = "not_predicted"
+DELTA_UNMEASURED = "not_measured"
+
+
+def prediction_skeleton(cfg=None) -> dict:
+    """One row per vector, asking what the blue team expects to happen.
+
+    Per VECTOR rather than per hit, because a prediction has to be made
+    before the hits exist. Per vector rather than per ATT&CK technique
+    because a vector is the thing an exercise actually exercises, and the
+    techniques follow from it.
+    """
+    rows = []
+    for vector, coverage in VECTORS.items():
+        rows.append({
+            "vector": vector,
+            "label": coverage.label,
+            "techniques": list(coverage.technique_ids),
+            "telemetry_we_expect_you_to_have":
+                [s.source for s in coverage.telemetry if s.default_on],
+            # The one field to fill in, before the exercise runs.
+            "predicted": None,
+            "confidence_notes": "",
+        })
+    return {
+        "artifact": PREDICTIONS_ARTIFACT,
+        "engagement_id": (getattr(cfg, "engagement_id", "") if cfg else ""),
+        "generated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+        "how_to_fill": (
+            'BEFORE the exercise runs, set "predicted" for each vector to '
+            'the best outcome you expect: '
+            + ", ".join(f'"{a}" ({ANSWER_HELP[a]})' for a in ANSWERS)
+            + '. Leave it null for a vector you would rather not call. The '
+              'point of recording this first is that a prediction made after '
+              'the results is not a prediction, and the comparison says so '
+              'when the timestamps show it happened that way.'),
+        "rows": rows,
+    }
+
+
+def load_predictions(path: str | Path) -> dict:
+    """Read a prediction sheet, and refuse anything else."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DetectError(f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise DetectError(f"{path}: expected a JSON object")
+    if data.get("artifact") != PREDICTIONS_ARTIFACT:
+        raise DetectError(
+            f"{path}: not a prediction sheet -- its \"artifact\" field says "
+            f"{data.get('artifact')!r}, expected {PREDICTIONS_ARTIFACT!r}. "
+            f"Write one with `coldlight detect predict --json "
+            f"PREDICTIONS.json`.")
+    if not isinstance(data.get("rows"), list):
+        raise DetectError(f"{path}: a prediction sheet with no \"rows\" list")
+    return data
+
+
+@dataclass(frozen=True)
+class Delta:
+    """One vector's prediction against what was measured."""
+    vector: str
+    label: str
+    predicted: str
+    verdict: str
+    answered: int
+    reached: int        # answered hits that met or beat the prediction
+    detail: str
+
+    def to_dict(self) -> dict:
+        return {"vector": self.vector, "label": self.label,
+                "predicted": self.predicted, "verdict": self.verdict,
+                "answered": self.answered, "reached": self.reached,
+                "detail": self.detail}
+
+
+def _predicted_answers(predictions: dict) -> dict[str, str]:
+    """The filled-in predictions, by vector. Strict, like the outcomes."""
+    out: dict[str, str] = {}
+    for index, row in enumerate(predictions.get("rows") or [], start=1):
+        if not isinstance(row, dict):
+            raise DetectError(f"prediction row {index}: expected an object")
+        vector = str(row.get("vector") or "").strip().lower()
+        value = row.get("predicted")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if not isinstance(value, str):
+            raise DetectError(
+                f"prediction row {index} ({vector or 'no vector'}): "
+                f"{value!r} is not one of {', '.join(ANSWERS)}")
+        key = value.strip().lower().replace(" ", "_").replace("-", "_")
+        if key not in ANSWERS:
+            raise DetectError(
+                f"prediction row {index} ({vector or 'no vector'}): "
+                f"{value!r} is not one of {', '.join(ANSWERS)}")
+        if vector:
+            out[vector] = key
+    return out
+
+
+def overconfidence(predictions: dict, data: dict) -> list[Delta]:
+    """Each vector's prediction against the hits that were answered.
+
+    Classified per hit rather than against an average. A vector predicted
+    `alerted` whose hits came back two alerted and two blind is not "half
+    an alert" -- it is a prediction that held for half the hits, and
+    averaging that into a single rate would hide the half that failed.
+
+    A vector predicted but never exercised, and a vector exercised but
+    never predicted, are both reported. Dropping either would let the
+    comparison quietly shrink to the cases that happen to agree.
+    """
+    predicted = _predicted_answers(predictions)
+    measured = by_vector(data)
+    out: list[Delta] = []
+
+    for vector in sorted(set(predicted) | set(measured)):
+        coverage = VECTORS.get(vector)
+        label = coverage.label if coverage else vector
+        outcome = measured.get(vector)
+        want = predicted.get(vector, "")
+
+        if not want:
+            out.append(Delta(
+                vector, label, "", DELTA_UNPREDICTED,
+                outcome.answered if outcome else 0, 0,
+                "exercised, but no prediction was recorded for it"))
+            continue
+        if outcome is None or not outcome.answered:
+            out.append(Delta(
+                vector, label, want, DELTA_UNMEASURED, 0, 0,
+                "predicted, but no outcome was recorded for this vector"))
+            continue
+
+        floor = _ANSWER_RANK[want]
+        reached = sum(count for answer, count in outcome.counts.items()
+                      if _ANSWER_RANK[answer] >= floor)
+        beaten = sum(count for answer, count in outcome.counts.items()
+                     if _ANSWER_RANK[answer] > floor)
+        if reached == 0:
+            verdict = DELTA_OVERCONFIDENT
+            detail = (f"predicted {want}; not one of {outcome.answered} "
+                      f"answered hit(s) reached it")
+        elif reached < outcome.answered:
+            verdict = DELTA_PARTLY
+            detail = (f"predicted {want}; {reached} of {outcome.answered} "
+                      f"answered hit(s) reached it")
+        elif beaten == outcome.answered:
+            verdict = DELTA_BEATEN
+            detail = (f"predicted {want}; all {outcome.answered} answered "
+                      f"hit(s) did better")
+        else:
+            verdict = DELTA_MET
+            detail = (f"predicted {want}; all {outcome.answered} answered "
+                      f"hit(s) reached it")
+        out.append(Delta(vector, label, want, verdict, outcome.answered,
+                         reached, detail))
+    return out
+
+
+def prediction_was_late(predictions: dict, data: dict) -> str:
+    """Whether the prediction sheet was written after the hits it predicts.
+
+    A prediction recorded after the results is not a prediction, and this is
+    the one thing the artifacts can check for themselves. It is reported
+    rather than refused: the clock may be wrong, the sheet may have been
+    regenerated for formatting, and calling an honest team dishonest over a
+    timestamp would be worse than the thing it guards. Returns an empty
+    string when there is nothing to say.
+    """
+    written = _parse_utc(predictions.get("generated"))
+    if written is None:
+        return ""
+    stamps = [_parse_utc(row.get("when_utc"))
+              for row in (data.get("rows") or []) if isinstance(row, dict)]
+    earliest = min((s for s in stamps if s is not None), default=None)
+    if earliest is None or written <= earliest:
+        return ""
+    return (f"the prediction sheet is dated {written:%Y-%m-%d %H:%M}Z, after "
+            f"the first hit it predicts ({earliest:%Y-%m-%d %H:%M}Z). A "
+            f"prediction recorded after the results is not a prediction -- "
+            f"check the clock, or treat the delta below as commentary")
+
+
+# ---------------------------------------------------------------------------
+# Rules against telemetry: which of our own deliverables cannot fire
+# ---------------------------------------------------------------------------
+
+def all_data_sources() -> dict[str, DataSource]:
+    """Every declared telemetry source, by its name.
+
+    One name can appear under more than one vector; they describe the same
+    source, so the first wins and a test asserts they do not disagree about
+    default_on.
+    """
+    sources: dict[str, DataSource] = {}
+    for coverage in VECTORS.values():
+        for source in coverage.telemetry:
+            sources.setdefault(source.source, source)
+    return sources
+
+
+def rules_for_vector(vector: str, cfg=None) -> list[SigmaRule]:
+    """The rules that would have to fire for a hit on this vector.
+
+    Matched on ATT&CK technique, which is the only thing a rule and a vector
+    genuinely share. A rule tagged with a technique this vector exercises is
+    a rule that claims this hit.
+    """
+    coverage = VECTORS.get((vector or "").lower())
+    if coverage is None:
+        return []
+    wanted = set(coverage.technique_ids)
+    return [rule for rule in generate_rules(cfg)
+            if wanted & set(rule.technique_ids)]
+
+
+@dataclass(frozen=True)
+class InertRule:
+    """A rule that was shipped and may not be able to fire."""
+    filename: str
+    title: str
+    source: str
+    reason: str
+    demonstrated: bool      # measured, rather than inferred from default_on
+
+
+def inert_rules(data: dict | None = None, cfg=None) -> list[InertRule]:
+    """Rules we shipped that cannot fire, or may not be able to.
+
+    A tool that counts its own deliverables as value is grading its own
+    homework, and four Sigma rules in a directory look like four detections
+    whether or not the telemetry beneath them exists. Two strengths of
+    claim, kept apart because they are different sentences:
+
+      * PRESUMED -- the rule needs a source declared `default_on=False`. We
+        have not measured anything; we know Windows ships with it off.
+      * DEMONSTRATED -- a hit on this rule's vector came back
+        `no_telemetry`, so for that hit nothing recorded anything at all.
+
+    The demonstrated case deliberately does NOT name which source was
+    missing. A `no_telemetry` answer says the chain produced nothing; it
+    does not say which link broke, and picking one would be inventing a
+    finding. The vector's sources are listed for the reader to work through.
+    """
+    sources = all_data_sources()
+    out: list[InertRule] = []
+
+    for rule in generate_rules(cfg):
+        for name in rule.requires:
+            source = sources.get(name)
+            if source is not None and not source.default_on:
+                out.append(InertRule(
+                    filename=rule.filename, title=rule.title, source=name,
+                    reason=f"{name} is off by default on Windows; enable it "
+                           f"or this rule cannot fire",
+                    demonstrated=False))
+
+    if data:
+        # The whole vector blind, not merely one hit of it. One host among
+        # twelve recording nothing is a problem with that host; every
+        # answered hit recording nothing is a collection gap. This is the
+        # same threshold control_verdicts uses, deliberately -- two
+        # different answers to "is the telemetry there" would be a
+        # contradiction inside one report.
+        blind = {v for v, outcome in by_vector(data).items()
+                 if outcome.answered and outcome.blind == outcome.answered}
+        for vector in sorted(blind):
+            coverage = VECTORS.get(vector)
+            for rule in rules_for_vector(vector, cfg):
+                out.append(InertRule(
+                    filename=rule.filename, title=rule.title,
+                    source=(", ".join(s.source for s in coverage.telemetry)
+                            if coverage else ""),
+                    reason=f"every answered {vector} hit came back 'no "
+                           f"telemetry', so nothing recorded any of them; "
+                           f"which of this vector's sources is missing is "
+                           f"not established",
+                    demonstrated=True))
+    return out
+
+
+@dataclass(frozen=True)
+class Unfired:
+    """Rules that claim a vector whose hits were logged and never alerted."""
+    vector: str
+    label: str
+    hits: int
+    # Rules whose telemetry is on by default, so deploying them should work.
+    deployable: tuple[str, ...]
+    # Rules that match but need a source enabled first. Kept apart because
+    # telling somebody to deploy a rule that cannot fire is worse advice
+    # than saying nothing at all.
+    needs_telemetry: tuple[str, ...]
+
+
+def unfired_rules(data: dict, cfg=None) -> list[Unfired]:
+    """The highest-value gap in the worksheet, grouped per vector.
+
+    This is the one place the tool can close the loop all the way to a fix:
+    the telemetry existed, no alert fired, and the rule that would have
+    fired is one we already shipped. Naming it turns a finding into a
+    deployment step.
+
+    Grouped per vector rather than per hit, because the rules that claim a
+    hit are a property of its vector -- one line per vector says the same
+    thing as twenty identical lines per hit, and the twenty teach a reader
+    to skim.
+    """
+    sources = all_data_sources()
+    counts: dict[str, int] = {}
+    for row in data.get("rows") or []:
+        if _answer_of(row) != OUTCOME_LOGGED:
+            continue
+        vector = str(row.get("vector") or "unknown").lower()
+        counts[vector] = counts.get(vector, 0) + 1
+
+    out: list[Unfired] = []
+    for vector, hits in sorted(counts.items()):
+        coverage = VECTORS.get(vector)
+        deployable: list[str] = []
+        blocked: list[str] = []
+        for rule in rules_for_vector(vector, cfg):
+            off = [name for name in rule.requires
+                   if name in sources and not sources[name].default_on]
+            (blocked if off else deployable).append(rule.filename)
+        out.append(Unfired(
+            vector=vector, label=coverage.label if coverage else vector,
+            hits=hits, deployable=tuple(deployable),
+            needs_telemetry=tuple(blocked)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The negative control: is the pipeline working at all?
+# ---------------------------------------------------------------------------
+#
+# An exercise that detects nothing is ambiguous. Either the blue team is
+# blind, or the exercise never really ran, or the telemetry never reached
+# the SIEM -- three findings with three different owners, and reporting the
+# first when it was the third is how a purple team loses its welcome.
+#
+# The control is NOT a new action. ColdLight executes nothing extra for
+# this: it names which of the things the awareness test already did was
+# unmissable on a managed host, and asks whether THAT was seen. If the
+# unmissable thing was not seen, the finding is instrumentation, not
+# detection.
+#
+# Crucially, not every vector has one. A link or a QR code can be opened on
+# a personal phone over cellular, where no corporate telemetry exists by
+# construction and silence is the expected result rather than a failure --
+# which is what the qr gap text has always said. Those vectors get no
+# control, and this says so rather than inventing one.
+
+VERDICT_WORKING = "pipeline_confirmed"
+VERDICT_BROKEN = "pipeline_suspect"
+VERDICT_NO_CONTROL = "no_control_for_this_vector"
+VERDICT_UNANSWERED = "not_established"
+
+
+@dataclass(frozen=True)
+class ControlVerdict:
+    vector: str
+    verdict: str
+    control: str
+    detail: str
+
+
+def control_verdicts(data: dict) -> list[ControlVerdict]:
+    """Per vector: can silence here be read as a detection failure at all?"""
+    out: list[ControlVerdict] = []
+    for vector, outcome in sorted(by_vector(data).items()):
+        coverage = VECTORS.get(vector)
+        control = coverage.control if coverage else ""
+        if not control:
+            out.append(ControlVerdict(
+                vector, VERDICT_NO_CONTROL, "",
+                f"{vector} has no source that must see a hit: it can be "
+                f"opened off the corporate network entirely, so silence "
+                f"here is not evidence of a detection gap"))
+            continue
+        if not outcome.answered:
+            out.append(ControlVerdict(
+                vector, VERDICT_UNANSWERED, control,
+                "no outcome recorded for this vector yet"))
+            continue
+        if outcome.blind == outcome.answered:
+            out.append(ControlVerdict(
+                vector, VERDICT_BROKEN, control,
+                f"every answered {vector} hit recorded no telemetry at all, "
+                f"including {control}, which is on by default and sees a "
+                f"hit on any managed host. Treat this as an instrumentation "
+                f"failure to rule out before reading it as a detection gap"))
+            continue
+        out.append(ControlVerdict(
+            vector, VERDICT_WORKING, control,
+            f"at least one {vector} hit produced telemetry, so the chain "
+            f"works and a miss on another hit is a detection gap rather "
+            f"than a collection one"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Purple-team analysis over recorded outcomes
+# ---------------------------------------------------------------------------
+#
+# Everything below is a pure function over (sheet, hits). Each figure carries
+# the denominator it was computed over, and a figure that cannot be computed
+# honestly is left out rather than estimated. A detection metric with a
+# flattering denominator is worse than no metric: it survives into a slide.
+
+# Below this many answered hits a rate is not reported as a rate. Not a
+# confidence interval -- just the point under which a percentage misleads
+# more than it informs. Three of four is 75% and means almost nothing.
+MIN_RATE_SAMPLE = 5
+
+# How a clock skew between the hit and the alert is treated. An alert
+# timestamped BEFORE the thing it alerted on is a data error, not a negative
+# latency, and silently clamping it to zero would turn a broken clock into a
+# flattering MTTD.
+MAX_PLAUSIBLE_LATENCY_HOURS = 168
+
+
+def _answer_of(row) -> str | None:
+    """The normalised answer in a row, or None if it carries none.
+
+    summarise_outcomes is the strict reader and raises on an answer it does
+    not know. The analysis functions run after it, over a sheet it accepted,
+    so here an unknown value can only mean the caller skipped validation --
+    in which case it is not an answer and must not be counted as one.
+    """
+    outcome = row.get("outcome") if isinstance(row, dict) else None
+    if not isinstance(outcome, str) or not outcome.strip():
+        return None
+    key = outcome.strip().lower().replace(" ", "_").replace("-", "_")
+    return key if key in ANSWERS else None
+
+
+def _parse_utc(text):
+    """An ISO-8601 instant, or None. Never raises: this runs over a file a
+    human edited by hand."""
+    value = (text or "").strip() if isinstance(text, str) else ""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (parsed.replace(tzinfo=timezone.utc)
+            if parsed.tzinfo is None else parsed)
+
+
+@dataclass
+class VectorOutcome:
+    """What was established for one vector."""
+    vector: str
+    label: str = ""
+    total: int = 0
+    counts: dict[str, int] = field(default_factory=dict)
+    unanswered: int = 0
+
+    @property
+    def answered(self) -> int:
+        return sum(self.counts.get(a, 0) for a in ANSWERS)
+
+    @property
+    def alerted(self) -> int:
+        return self.counts.get(OUTCOME_ALERTED, 0)
+
+    @property
+    def missed(self) -> int:
+        return sum(self.counts.get(a, 0) for a in MISSES)
+
+    @property
+    def blind(self) -> int:
+        """Hits nothing recorded at all -- a collection gap, not a rule gap."""
+        return self.counts.get(OUTCOME_NO_TELEMETRY, 0)
+
+    @property
+    def alerted_rate(self) -> float | None:
+        """None below MIN_RATE_SAMPLE, and None with nothing answered.
+
+        A rate over four hits is a number people quote and nobody qualifies,
+        so it is not offered. `alerted` and `answered` are always available
+        for a reader who wants to do the division knowing the n.
+        """
+        if self.answered < MIN_RATE_SAMPLE:
+            return None
+        return self.alerted / self.answered
+
+    def to_dict(self) -> dict:
+        return {"vector": self.vector, "label": self.label,
+                "total": self.total, "answered": self.answered,
+                "unanswered": self.unanswered, "alerted": self.alerted,
+                "missed": self.missed, "blind": self.blind,
+                "counts": dict(self.counts),
+                "alerted_rate": (round(self.alerted_rate, 3)
+                                 if self.alerted_rate is not None else None)}
+
+
+def by_vector(data: dict, hits: list[dict] | None = None
+              ) -> dict[str, VectorOutcome]:
+    """Recorded outcomes grouped by the vector that produced the hit.
+
+    The vector is read from the sheet's own row, which outcome_skeleton
+    copied off the hit. Falling back to the hits database would make this
+    disagree with itself when the two have drifted, and the sheet is the
+    artifact somebody answered against.
+    """
+    out: dict[str, VectorOutcome] = {}
+    for row in data.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        vector = str(row.get("vector") or "unknown").lower()
+        coverage = VECTORS.get(vector)
+        entry = out.setdefault(vector, VectorOutcome(
+            vector=vector, label=coverage.label if coverage else vector))
+        entry.total += 1
+        answer = _answer_of(row)
+        if answer is None:
+            entry.unanswered += 1
+        else:
+            entry.counts[answer] = entry.counts.get(answer, 0) + 1
+    return out
+
+
+@dataclass
+class Latency:
+    """Measured time-to-alert, over the hits that alerted at all."""
+    samples: list[tuple[str, int]] = field(default_factory=list)
+    # alerted rows carrying no alerted_at: the reason the denominator below
+    # is not simply "the hits that alerted".
+    untimed: int = 0
+    implausible: list[str] = field(default_factory=list)
+
+    @property
+    def count(self) -> int:
+        return len(self.samples)
+
+    @property
+    def mean_seconds(self) -> int | None:
+        if not self.samples:
+            return None
+        return round(sum(s for _k, s in self.samples) / len(self.samples))
+
+    @property
+    def median_seconds(self) -> int | None:
+        if not self.samples:
+            return None
+        ordered = sorted(s for _k, s in self.samples)
+        middle = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[middle]
+        return round((ordered[middle - 1] + ordered[middle]) / 2)
+
+    @property
+    def worst_seconds(self) -> int | None:
+        return max((s for _k, s in self.samples), default=None)
+
+    def to_dict(self) -> dict:
+        return {"timed": self.count, "untimed": self.untimed,
+                "mean_seconds": self.mean_seconds,
+                "median_seconds": self.median_seconds,
+                "worst_seconds": self.worst_seconds,
+                "implausible": list(self.implausible)}
+
+
+def detection_latency(data: dict) -> Latency:
+    """Time from the hit to the alert, for rows that recorded both.
+
+    Computable ONLY for rows answered `alerted` and carrying an alerted_at,
+    so the denominator is "of the hits we detected and timed" -- never "of
+    all hits". That distinction is the whole value of the number: a mean
+    time to detect over a set that excludes everything undetected is the
+    figure every vendor quotes, and quoting it without its denominator is
+    how an organisation that catches one attack in five reports a healthy
+    four-minute MTTD.
+
+    An alert timestamped before its hit is reported, not clamped. A negative
+    latency is a broken clock or a mistyped date, and silently treating it
+    as zero would launder a data error into a flattering number.
+    """
+    result = Latency()
+    for row in data.get("rows") or []:
+        if _answer_of(row) != OUTCOME_ALERTED:
+            continue
+        when = _parse_utc(row.get("when_utc"))
+        alerted = _parse_utc(row.get("alerted_at"))
+        run_id = str(row.get("run_id") or "?")
+        if when is None or alerted is None:
+            result.untimed += 1
+            continue
+        delta = int((alerted - when).total_seconds())
+        if delta < 0 or delta > MAX_PLAUSIBLE_LATENCY_HOURS * 3600:
+            result.implausible.append(run_id)
+            continue
+        result.samples.append((run_id, delta))
+    return result
+
+
+# Hours treated as inside a normal working day, in the hit's own recorded
+# time. Deliberately crude and deliberately stated: the point is not to
+# model a shift rota but to notice when every miss is at 03:00, and a
+# reader has to be able to see which hours were counted.
+BUSINESS_HOURS = range(8, 19)
+
+
+@dataclass
+class ShiftCoverage:
+    """Outcomes split by when the hit happened."""
+    buckets: dict[str, VectorOutcome] = field(default_factory=dict)
+    undated: int = 0
+
+    @property
+    def comparable(self) -> bool:
+        """Whether both buckets hold enough answered hits to be contrasted.
+
+        Two buckets of three hits each will always differ, and the
+        difference will always be noise. Below the floor this reports
+        nothing rather than a finding somebody will act on.
+        """
+        inside = self.buckets.get("business_hours")
+        outside = self.buckets.get("out_of_hours")
+        return bool(inside and outside
+                    and inside.answered >= MIN_RATE_SAMPLE
+                    and outside.answered >= MIN_RATE_SAMPLE)
+
+    def to_dict(self) -> dict:
+        return {"comparable": self.comparable, "undated": self.undated,
+                "buckets": {k: v.to_dict() for k, v in self.buckets.items()}}
+
+
+def shift_coverage(data: dict) -> ShiftCoverage:
+    """Detection inside and outside working hours.
+
+    A different KIND of finding from the rest of this module: when misses
+    cluster out of hours, the gap is a rota, not a rule, and no amount of
+    detection engineering fixes it. Computed from timestamps already
+    collected, and reported only when both buckets carry enough answered
+    hits to contrast -- see ShiftCoverage.comparable.
+    """
+    result = ShiftCoverage()
+    for row in data.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        when = _parse_utc(row.get("when_utc"))
+        if when is None:
+            result.undated += 1
+            continue
+        weekend = when.weekday() >= 5
+        name = ("business_hours"
+                if (not weekend and when.hour in BUSINESS_HOURS)
+                else "out_of_hours")
+        entry = result.buckets.setdefault(name, VectorOutcome(
+            vector=name,
+            label=("Mon-Fri " f"{BUSINESS_HOURS.start:02d}:00-"
+                   f"{BUSINESS_HOURS.stop - 1:02d}:59 UTC"
+                   if name == "business_hours"
+                   else "evenings, nights and weekends, UTC")))
+        entry.total += 1
+        answer = _answer_of(row)
+        if answer is None:
+            entry.unanswered += 1
+        else:
+            entry.counts[answer] = entry.counts.get(answer, 0) + 1
+    return result
+
+
+def _fmt_seconds(value) -> str:
+    if value is None:
+        return "-"
+    if value < 90:
+        return f"{value}s"
+    if value < 5400:
+        return f"{value // 60}m {value % 60:02d}s"
+    return f"{value // 3600}h {(value % 3600) // 60:02d}m"
+
+
+def purple_report(data: dict, *, predictions: dict | None = None,
+                  previous: dict | None = None, cfg=None,
+                  hits: list[dict] | None = None) -> str:
+    """Everything the recorded outcomes support, and nothing they do not.
+
+    Each section omits itself when the data cannot carry it. A purple-team
+    report that prints an empty "mean time to detect: -" teaches the reader
+    to skim past the sections that do have numbers.
+    """
+    out: list[str] = [outcome_report(summarise_outcomes(data, hits))]
+
+    vectors = by_vector(data)
+    if vectors:
+        out.append("")
+        out.append("Per vector")
+        for vector, outcome in sorted(vectors.items()):
+            rate = ("" if outcome.alerted_rate is None
+                    else f"  ({100 * outcome.alerted_rate:.0f}% alerted)")
+            out.append(f"   {outcome.label or vector}: {outcome.alerted} "
+                       f"alerted, {outcome.missed} missed, "
+                       f"{outcome.unanswered} unchecked{rate}")
+        if any(o.alerted_rate is None and o.answered for o in vectors.values()):
+            out.append(f"   (a rate is only shown at {MIN_RATE_SAMPLE}+ "
+                       f"answered hits -- below that it misleads)")
+
+    verdicts = control_verdicts(data)
+    suspect = [v for v in verdicts if v.verdict == VERDICT_BROKEN]
+    nocontrol = [v for v in verdicts if v.verdict == VERDICT_NO_CONTROL]
+    if suspect:
+        out.append("")
+        out.append("!! Is the pipeline working at all?")
+        for verdict in suspect:
+            out.append(f"   {verdict.vector}: {verdict.detail}")
+    if nocontrol:
+        out.append("")
+        out.append("Vectors where silence is NOT evidence of a gap:")
+        for verdict in nocontrol:
+            out.append(f"   {verdict.vector}: {verdict.detail}")
+
+    latency = detection_latency(data)
+    if latency.count or latency.untimed or latency.implausible:
+        out.append("")
+        out.append("Time to alert")
+        if latency.count:
+            out.append(f"   median {_fmt_seconds(latency.median_seconds)}, "
+                       f"mean {_fmt_seconds(latency.mean_seconds)}, "
+                       f"worst {_fmt_seconds(latency.worst_seconds)}")
+            out.append(f"   over the {latency.count} hit(s) that alerted AND "
+                       f"recorded a time -- not over all hits, and not over "
+                       f"all that alerted")
+        if latency.untimed:
+            out.append(f"   {latency.untimed} alerted hit(s) recorded no "
+                       f"alert time, so they are not in the figures above")
+        if latency.implausible:
+            out.append(f"   !! {len(latency.implausible)} hit(s) alerted "
+                       f"before they happened, which is a clock or a typo: "
+                       f"{', '.join(latency.implausible[:4])}")
+
+    shift = shift_coverage(data)
+    if shift.comparable:
+        out.append("")
+        out.append("By time of day")
+        for name in ("business_hours", "out_of_hours"):
+            bucket = shift.buckets.get(name)
+            if bucket:
+                out.append(f"   {bucket.label}: {bucket.alerted} of "
+                           f"{bucket.answered} answered hit(s) alerted")
+        out.append("   A gap that is only out of hours is a rota, not a rule.")
+    elif shift.buckets:
+        out.append("")
+        out.append(f"By time of day: not compared -- both buckets need "
+                   f"{MIN_RATE_SAMPLE}+ answered hits and one does not have "
+                   f"them.")
+
+    unfired = unfired_rules(data, cfg)
+    if unfired:
+        out.append("")
+        out.append("Logged but never alerted -- the telemetry was there and "
+                   "the rule is already written:")
+        for item in unfired:
+            out.append(f"   {item.label or item.vector}, {item.hits} hit(s):")
+            if item.deployable:
+                out.append(f"      deploy {', '.join(item.deployable)}")
+            if item.needs_telemetry:
+                out.append(
+                    f"      {', '.join(item.needs_telemetry)} also "
+                    f"{'match' if len(item.needs_telemetry) > 1 else 'matches'}"
+                    f", but need{'' if len(item.needs_telemetry) > 1 else 's'} "
+                    f"a source enabled first -- see below")
+            if not item.deployable and not item.needs_telemetry:
+                out.append("      no rule we ship claims this vector")
+
+    inert = inert_rules(data, cfg)
+    if inert:
+        out.append("")
+        out.append("Rules we shipped that may not be able to fire:")
+        for item in sorted(inert, key=lambda i: (i.demonstrated, i.filename)):
+            mark = "measured " if item.demonstrated else "presumed  "
+            out.append(f"   [{mark.strip()}] {item.filename}: {item.reason}")
+
+    if predictions is not None:
+        out.append("")
+        out.append("Predicted against measured")
+        late = prediction_was_late(predictions, data)
+        if late:
+            out.append(f"   !! {late}")
+        for delta in overconfidence(predictions, data):
+            out.append(f"   {delta.label or delta.vector}: {delta.detail}")
+
+    if previous is not None:
+        out.append("")
+        out.append("Against the last exercise")
+        drifts = compare_outcomes(data, previous)
+        worse = [d for d in drifts if d.verdict == DECAY_REGRESSED]
+        if worse:
+            out.append(f"   !! {len(worse)} vector(s) detect LESS than they "
+                       f"did:")
+        for drift in drifts:
+            out.append(f"   {drift.vector}: {drift.verdict} -- {drift.detail}")
+
+    return "\n".join(out)
+
+
+def navigator_json(name: str | None = None,
+                   outcomes: dict | None = None) -> str:
+    return json.dumps(navigator_layer(name, outcomes), indent=2)

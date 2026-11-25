@@ -1683,10 +1683,30 @@ python coldlight.py detect map                              # what this exercise
 python coldlight.py detect rules --out sigma/ --config campaign.toml
 python coldlight.py detect navigator --out attack_layer.json
 python coldlight.py detect checklist --config campaign.toml --out checklist.md
+python coldlight.py detect predict --json predictions.json   # BEFORE the exercise
 python coldlight.py detect validate --db hits.db --out worksheet.md \
                                     --json detection.json
-python coldlight.py detect outcomes detection.json --db hits.db
+python coldlight.py detect outcomes detection.json --db hits.db \
+        --predictions predictions.json --no-worse-than last-quarter.json
+python coldlight.py detect navigator --out measured.json --outcomes detection.json
 ```
+
+Once outcomes are recorded, `detect outcomes` reports what they support and
+nothing more:
+
+| | |
+|---|---|
+| **Predicted vs measured** | What the blue team said it would catch, against what it did. Classified per hit, not averaged. A sheet dated after the hits is called out. |
+| **Detection decay** | `--no-worse-than` fails when a vector detects less than it did last time. Shares, never counts, so a bigger exercise is not a regression. |
+| **Inert rules** | Which rules *we shipped* need telemetry that is off by default — and which are demonstrably inert because a whole vector came back blind. |
+| **Negative control** | Whether silence means a detection gap at all. A vector that can be opened off the corporate network has no control, and says so. |
+| **Time to alert** | Measured, over the hits that alerted **and** recorded a time. Never over all hits. |
+| **Unfired rules** | For a logged-but-not-alerted hit, the rule already written that would have caught it — excluding any that cannot fire. |
+| **Shift coverage** | Whether the gap is a rota rather than a rule. Only when both buckets clear the sample floor. |
+
+A rate is withheld below five answered hits, in every one of those rows.
+Three of four is 75% and means almost nothing, and a rate is the figure most
+likely to be quoted without its *n*.
 
 ### What it maps to
 

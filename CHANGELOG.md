@@ -7,6 +7,90 @@ All notable changes to ColdLight. Format loosely follows
 ## [Unreleased]
 
 ### Added
+- **Seven purple-team analyses over the recorded outcomes.** Closing the
+  detection loop made outcomes readable; this is what reading them is for.
+  Every figure carries the denominator it was computed over, and one that
+  cannot be computed honestly is absent rather than estimated — a detection
+  metric with a flattering denominator survives into a slide whether or not
+  it was ever true.
+
+  ```bash
+  coldlight detect predict  --json predictions.json      # before the exercise
+  coldlight detect outcomes detection.json --db hits.db \
+      --predictions predictions.json --no-worse-than last-quarter.json
+  coldlight detect navigator --out measured.json --outcomes detection.json
+  ```
+  - **Predicted against measured.** `detect predict` writes a sheet the blue
+    team fills in *before* the exercise, using the same three words an
+    outcome uses — because a prediction is an outcome stated early, and two
+    scales would need a mapping between them. The delta is classified **per
+    hit, not averaged**: a vector predicted `alerted` whose hits came back
+    two alerted and two blind is not half an alert. A sheet dated after the
+    hits it predicts is called out, because a prediction recorded after the
+    results is not a prediction — reported rather than refused, since the
+    clock may simply be wrong.
+  - **Detection decay.** `--no-worse-than` compares this exercise against an
+    earlier one per vector and exits 1 when detection fell. Two signals,
+    because they survive different sample sizes: the **best outcome
+    achieved** (robust at four hits, which is what a real engagement has)
+    and the **alert rate** (only above a five-hit floor, because comparing
+    one-in-three to one-in-four is comparing noise). Shares, never counts —
+    an exercise with twice the hits and twice the alerts has not got worse,
+    and a gate that says otherwise gets switched off.
+  - **Inert rules: which of our own deliverables cannot fire.** Each Sigma
+    rule now declares the telemetry it needs, and one of the four shipped
+    rules requires a source Windows ships *off*. Presumed and demonstrated
+    are kept apart: presumed means the source is off by default, demonstrated
+    means every answered hit on that vector came back with no telemetry at
+    all. The demonstrated case deliberately does **not** name which source
+    was missing — a `no_telemetry` answer says the chain produced nothing, it
+    does not say which link broke. The dependency is *declared* on the rule
+    rather than derived, because Sigma's `logsource` taxonomy and the prose
+    in `DataSource.source` have no mapping between them and guessing one
+    would be exactly the inference this project refuses; a test fails if a
+    declared name resolves to nothing.
+  - **A negative control for the measurement itself.** An exercise that
+    detected nothing is ambiguous — a blind blue team, an exercise that never
+    ran, or telemetry that never reached the SIEM are three findings with
+    three different owners. ColdLight executes nothing extra for this: each
+    vector names the source that *must* see a hit on a managed host, and if
+    even that saw nothing the finding is instrumentation rather than
+    detection. **Not every vector has one.** A link or a QR code can be
+    opened on a personal phone over cellular, where no corporate telemetry
+    exists by construction, so those vectors get no control and say so —
+    which is what the QR vector's own gap text has always warned.
+  - **Measured time to alert.** Computable only for rows answered `alerted`
+    *and* carrying an `alerted_at`, so the denominator is "of the hits we
+    detected and timed" — never "of all hits". That distinction is the whole
+    value of the number: an MTTD over a set that excludes everything
+    undetected is the figure every vendor quotes. An alert timestamped before
+    its hit is reported, not clamped, because silently treating it as zero
+    would launder a broken clock into a flattering number.
+  - **Logged but never alerted → the rule that would have caught it.**
+    Grouped per vector rather than per hit, and rules known to need telemetry
+    that is off are listed separately from the ones to deploy: telling
+    somebody to deploy a rule that cannot fire is worse advice than saying
+    nothing.
+  - **Shift coverage.** A different *kind* of finding — when misses cluster
+    out of hours the gap is a rota, not a rule, and no amount of detection
+    engineering fixes it. Reported only when both buckets clear the sample
+    floor, and the hours counted are stated rather than implied.
+  - **An ATT&CK layer of what was CAUGHT.** `detect navigator --outcomes`
+    scores each technique by the share of answered hits that alerted, with
+    techniques nobody recorded an outcome for painted **off the gradient in
+    grey** — scoring them 0 would put "nobody checked" at the same place as
+    "nobody caught it". The existing exercise layer is unchanged: it is
+    titled "awareness-test coverage", says "Techniques exercised", and its
+    `score: 100` is a claim about this tool, not about anyone's detection.
+    One sentence was added to its description so the two cannot be confused.
+- **A vector could not be stated when ingesting hits.** `ingest_jsonl`
+  recorded every hit as `usb` and `report --ingest` had no flag to say
+  otherwise, so a link or QR campaign ingested offline came out as a USB
+  campaign — and with it every per-vector figure above. `--vector` is new;
+  the default is unchanged, because that path exists for logs collected off
+  the sticks. The vector stays the *caller's* to state: a payload has no idea
+  whether it was reached from a stick, a link or a printed code, and a field
+  it filled in itself would be a guess.
 - **The detection class can be assessed at all.** `coldlight_detect` was
   write-only: it had no `load`, `read` or `parse` function of any kind, so
   `detect validate` emitted a worksheet for a human and nothing could read an

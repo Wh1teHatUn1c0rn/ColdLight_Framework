@@ -713,3 +713,566 @@ def test_the_report_quotes_its_denominator():
     text = rd.outcome_report(rd.summarise_outcomes(data, hits))
     assert "1 of 2 validated hit(s) would not have reached a human" in text
     assert "NOT yet checked       : 1" in text
+# ---------------------------------------------------------------------------
+# Purple-team analysis
+#
+# Seven analyses over the same recorded outcomes. Most of what follows guards
+# a denominator: every figure here is one somebody will quote in a slide, and
+# a detection metric with a flattering denominator survives into the slide
+# whether or not it was true.
+# ---------------------------------------------------------------------------
+
+def sheet(spec, times=None, vectors=None):
+    """An outcome sheet for {vector: [answers]}, answers filled in."""
+    hits, flat = [], []
+    index = 0
+    for vector, answers in spec.items():
+        for answer in answers:
+            index += 1
+            hits.append({"run_id": f"r{index}", "hostname": "LT",
+                         "username": "u", "vector": vector,
+                         "timestamp_utc": (times or {}).get(
+                             f"r{index}", "2026-11-20T10:00:00Z")})
+            flat.append(answer)
+    data = rd.outcome_skeleton(hits)
+    for row, answer in zip(data["rows"], flat):
+        row["outcome"] = answer
+    return data, hits
+
+
+# ---- per-vector rollup ----------------------------------------------------
+
+def test_outcomes_roll_up_per_vector():
+    data, _ = sheet({"usb": ["alerted", "logged"], "qr": ["no_telemetry"]})
+    rolled = rd.by_vector(data)
+    assert rolled["usb"].alerted == 1 and rolled["usb"].missed == 1
+    assert rolled["qr"].blind == 1
+    assert rolled["usb"].label == rd.VECTORS["usb"].label
+
+
+def test_a_rate_is_withheld_below_the_sample_floor():
+    """Three of four is 75% and means nothing. A rate is the figure most
+    likely to be quoted without its n, so below the floor there is no rate
+    to quote -- the counts are always there for anyone who wants to divide
+    them knowing how few there were."""
+    data, _ = sheet({"usb": ["alerted"] * 3 + ["logged"]})
+    assert rd.by_vector(data)["usb"].alerted_rate is None
+    data, _ = sheet({"usb": ["alerted"] * 3 + ["logged"] * 2})
+    assert rd.by_vector(data)["usb"].alerted_rate == 0.6
+
+
+def test_an_unanswered_row_is_in_no_rate():
+    data, _ = sheet({"usb": ["alerted"] * 5 + [None] * 5})
+    rolled = rd.by_vector(data)["usb"]
+    assert rolled.total == 10 and rolled.answered == 5
+    assert rolled.alerted_rate == 1.0
+
+
+# ---- measured time to alert ----------------------------------------------
+
+def test_latency_is_measured_only_over_hits_that_alerted_and_were_timed():
+    """The denominator is the whole value of this number. A mean time to
+    detect over a set that excludes everything undetected is the figure
+    every vendor quotes, and quoting it without saying so is how an
+    organisation that catches one attack in five reports four minutes."""
+    data, _ = sheet({"usb": ["alerted", "alerted", "logged", "no_telemetry"]},
+                    times={"r1": "2026-11-20T10:00:00Z",
+                           "r2": "2026-11-20T10:00:00Z"})
+    data["rows"][0]["alerted_at"] = "2026-11-20T10:01:00Z"
+    data["rows"][1]["alerted_at"] = "2026-11-20T10:03:00Z"
+    latency = rd.detection_latency(data)
+    assert latency.count == 2
+    assert latency.mean_seconds == 120
+    assert latency.median_seconds == 120
+    assert latency.worst_seconds == 180
+
+
+def test_an_alerted_hit_with_no_time_is_counted_as_untimed_not_as_zero():
+    data, _ = sheet({"usb": ["alerted", "alerted"]})
+    data["rows"][0]["alerted_at"] = "2026-11-20T10:02:00Z"
+    latency = rd.detection_latency(data)
+    assert latency.count == 1 and latency.untimed == 1
+    assert latency.mean_seconds == 120
+
+
+def test_a_logged_hit_never_contributes_a_latency():
+    """Only `alerted` has a time to alert. A `logged` row with an
+    alerted_at is a contradiction in the sheet, and taking the number would
+    put a latency on a hit that alerted nobody."""
+    data, _ = sheet({"usb": ["logged"]})
+    data["rows"][0]["alerted_at"] = "2026-11-20T10:01:00Z"
+    assert rd.detection_latency(data).count == 0
+
+
+@pytest.mark.parametrize("alerted_at", [
+    "2026-11-20T09:59:00Z",          # before the hit
+    "2027-11-20T10:00:00Z",          # a year later
+])
+def test_an_impossible_latency_is_reported_not_clamped(alerted_at):
+    """A negative or absurd latency is a broken clock or a mistyped date.
+    Clamping it to zero would launder a data error into a flattering
+    number, and dropping it silently would hide that the sheet is wrong."""
+    data, _ = sheet({"usb": ["alerted"]})
+    data["rows"][0]["alerted_at"] = alerted_at
+    latency = rd.detection_latency(data)
+    assert latency.count == 0
+    assert latency.implausible == ["r1"]
+
+
+@pytest.mark.parametrize("bad", ["", "not a date", None, 17, "2026-13-45"])
+def test_an_unparseable_time_never_raises(bad):
+    """This runs over a file a human edited by hand."""
+    data, _ = sheet({"usb": ["alerted"]})
+    data["rows"][0]["alerted_at"] = bad
+    assert rd.detection_latency(data).untimed == 1
+
+
+# ---- shift coverage -------------------------------------------------------
+
+def test_shift_coverage_splits_on_the_hit_time():
+    data, _ = sheet(
+        {"usb": ["alerted"] * 5 + ["no_telemetry"] * 5},
+        times={f"r{i}": ("2026-11-20T10:00:00Z" if i <= 5
+                         else "2026-11-21T03:00:00Z") for i in range(1, 11)})
+    shift = rd.shift_coverage(data)
+    assert shift.comparable
+    assert shift.buckets["business_hours"].alerted == 5
+    assert shift.buckets["out_of_hours"].blind == 5
+
+
+def test_a_weekend_daytime_hit_is_out_of_hours():
+    """2026-11-21 is a Saturday."""
+    data, _ = sheet({"usb": ["alerted"]},
+                    times={"r1": "2026-11-21T10:00:00Z"})
+    assert "out_of_hours" in rd.shift_coverage(data).buckets
+
+
+def test_shift_coverage_refuses_to_contrast_two_tiny_buckets():
+    """Two buckets of three will always differ and the difference will
+    always be noise. A staffing finding somebody acts on needs more than
+    that."""
+    data, _ = sheet({"usb": ["alerted", "logged"]},
+                    times={"r1": "2026-11-20T10:00:00Z",
+                           "r2": "2026-11-21T03:00:00Z"})
+    assert not rd.shift_coverage(data).comparable
+
+
+def test_an_undated_hit_is_counted_as_undated():
+    data, _ = sheet({"usb": ["alerted"]}, times={"r1": ""})
+    assert rd.shift_coverage(data).undated == 1
+
+
+# ---- rules against telemetry ---------------------------------------------
+
+def test_every_rule_declares_telemetry_that_exists():
+    """The dependency is declared on the rule because Sigma's logsource
+    taxonomy and DataSource.source prose have no mapping between them, and
+    guessing one would be the kind of inference this project refuses. This
+    is what makes the declaration safe: a name that resolves to nothing
+    fails here."""
+    known = rd.all_data_sources()
+    for rule in rd.generate_rules(None):
+        assert rule.requires, f"{rule.filename} declares no telemetry"
+        for name in rule.requires:
+            assert name in known, (rule.filename, name)
+
+
+def test_two_vectors_describing_one_source_agree_about_it():
+    """all_data_sources keeps the first of a repeated name, so a
+    disagreement about default_on would be resolved silently by table
+    order."""
+    seen: dict[str, bool] = {}
+    for coverage in rd.VECTORS.values():
+        for source in coverage.telemetry:
+            if source.source in seen:
+                assert seen[source.source] == source.default_on, source.source
+            seen[source.source] = source.default_on
+
+
+def test_a_rule_needing_telemetry_that_is_off_is_presumed_inert():
+    """A tool that counts its own deliverables as value is grading its own
+    homework. Four rules in a directory look like four detections whether
+    or not the telemetry beneath them exists."""
+    inert = rd.inert_rules()
+    assert inert, "no rule is flagged, yet one requires an off-by-default source"
+    assert all(not item.demonstrated for item in inert)
+    names = {item.filename for item in inert}
+    assert "usb_device_arrival_driverframeworks.yml" in names
+
+
+def test_one_blind_hit_does_not_condemn_a_vectors_rules():
+    """One host among many recording nothing is a problem with that host.
+    Calling every rule on the vector inert from a single blind hit would
+    be a finding the data does not support."""
+    data, _ = sheet({"usb": ["alerted", "alerted", "no_telemetry"]})
+    assert not [i for i in rd.inert_rules(data) if i.demonstrated]
+
+
+def test_a_wholly_blind_vector_demonstrates_its_rules_cannot_fire():
+    data, _ = sheet({"usb": ["no_telemetry", "no_telemetry"]})
+    demonstrated = [i for i in rd.inert_rules(data) if i.demonstrated]
+    assert demonstrated
+    assert "not established" in demonstrated[0].reason
+
+
+def test_the_demonstrated_case_never_names_one_missing_source():
+    """A `no_telemetry` answer says the chain produced nothing. It does not
+    say which link broke, and picking one would be inventing a finding."""
+    data, _ = sheet({"usb": ["no_telemetry"]})
+    for item in rd.inert_rules(data):
+        if item.demonstrated:
+            assert "which of this vector's sources is missing is not " \
+                   "established" in item.reason
+
+
+def test_unfired_rules_are_grouped_per_vector_not_per_hit():
+    """The rules that claim a hit are a property of its vector. Twenty
+    identical lines teach a reader to skim past the section."""
+    data, _ = sheet({"usb": ["logged"] * 5})
+    unfired = rd.unfired_rules(data)
+    assert len(unfired) == 1
+    assert unfired[0].hits == 5
+
+
+def test_an_inert_rule_is_never_recommended_for_deployment():
+    """Telling somebody to deploy a rule that cannot fire is worse advice
+    than saying nothing."""
+    data, _ = sheet({"usb": ["logged"]})
+    item = rd.unfired_rules(data)[0]
+    assert "usb_device_arrival_driverframeworks.yml" in item.needs_telemetry
+    assert "usb_device_arrival_driverframeworks.yml" not in item.deployable
+    assert item.deployable
+
+
+def test_only_logged_hits_produce_a_deployment_step():
+    """An `alerted` hit needs no rule and a `no_telemetry` hit cannot be
+    fixed by one."""
+    data, _ = sheet({"usb": ["alerted", "no_telemetry"]})
+    assert rd.unfired_rules(data) == []
+
+
+# ---- the negative control -------------------------------------------------
+
+def test_a_vector_with_a_control_source_can_be_read_as_a_detection_gap():
+    data, _ = sheet({"usb": ["alerted", "no_telemetry"]})
+    verdict = next(v for v in rd.control_verdicts(data) if v.vector == "usb")
+    assert verdict.verdict == rd.VERDICT_WORKING
+
+
+def test_a_wholly_silent_controlled_vector_is_an_instrumentation_finding():
+    """The ambiguity this resolves: an exercise that detected nothing is
+    either a blind blue team, or an exercise that never ran, or telemetry
+    that never reached the SIEM. Three findings with three owners."""
+    data, _ = sheet({"usb": ["no_telemetry", "no_telemetry"]})
+    verdict = next(v for v in rd.control_verdicts(data) if v.vector == "usb")
+    assert verdict.verdict == rd.VERDICT_BROKEN
+    assert rd.VECTORS["usb"].control in verdict.detail
+
+
+@pytest.mark.parametrize("vector", ["link", "qr"])
+def test_a_vector_that_can_bypass_corporate_telemetry_has_no_control(vector):
+    """A QR code is scanned on a personal phone over cellular, which
+    produces no corporate telemetry by construction. Silence there is the
+    expected result, and inventing a control for it would turn the expected
+    result into a finding -- which is what the vector's own gap text has
+    always warned about."""
+    assert not rd.VECTORS[vector].control
+    data, _ = sheet({vector: ["no_telemetry"]})
+    verdict = next(v for v in rd.control_verdicts(data)
+                   if v.vector == vector)
+    assert verdict.verdict == rd.VERDICT_NO_CONTROL
+    assert "not evidence of a detection gap" in verdict.detail
+
+
+def test_the_control_source_is_one_that_is_actually_on_by_default():
+    """A control that needs enabling is not a control."""
+    sources = rd.all_data_sources()
+    for coverage in rd.VECTORS.values():
+        if coverage.control:
+            assert coverage.control in sources, coverage.vector
+            assert sources[coverage.control].default_on, coverage.vector
+
+
+def test_an_unanswered_vector_establishes_no_verdict():
+    data, _ = sheet({"usb": [None, None]})
+    verdict = next(v for v in rd.control_verdicts(data) if v.vector == "usb")
+    assert verdict.verdict == rd.VERDICT_UNANSWERED
+
+
+# ---- predicted against measured ------------------------------------------
+
+def predictions(**per_vector):
+    data = rd.prediction_skeleton()
+    for row in data["rows"]:
+        if row["vector"] in per_vector:
+            row["predicted"] = per_vector[row["vector"]]
+    return data
+
+
+def test_the_prediction_sheet_asks_before_and_leaves_it_blank():
+    data = rd.prediction_skeleton()
+    assert {row["vector"] for row in data["rows"]} == set(rd.VECTORS)
+    assert all(row["predicted"] is None for row in data["rows"])
+    assert "BEFORE the exercise" in data["how_to_fill"]
+
+
+def test_a_prediction_uses_the_same_three_words_as_an_outcome():
+    """A prediction is an outcome stated early. Two scales would need a
+    mapping between them, and the mapping is where the argument would be."""
+    for answer in rd.ANSWERS:
+        assert answer in rd.prediction_skeleton()["how_to_fill"]
+
+
+@pytest.mark.parametrize("predicted,answers,verdict", [
+    ("alerted", ["alerted", "alerted"], "met"),
+    ("alerted", ["alerted", "logged"], "partly_met"),
+    ("alerted", ["logged", "no_telemetry"], "overconfident"),
+    ("logged", ["alerted", "alerted"], "beaten"),
+    ("logged", ["logged", "alerted"], "met"),
+    ("logged", ["no_telemetry"], "overconfident"),
+    ("no_telemetry", ["no_telemetry"], "met"),
+])
+def test_the_delta_is_classified_per_hit_not_averaged(predicted, answers,
+                                                      verdict):
+    """A vector predicted `alerted` whose hits came back two alerted and
+    two blind is not half an alert. Averaging would hide the half that
+    failed."""
+    data, _ = sheet({"usb": answers})
+    delta = next(d for d in rd.overconfidence(predictions(usb=predicted), data)
+                 if d.vector == "usb")
+    assert delta.verdict == verdict, delta.detail
+
+
+def test_a_predicted_vector_never_exercised_is_reported():
+    data, _ = sheet({"usb": ["alerted"]})
+    delta = next(d for d in rd.overconfidence(predictions(qr="alerted"), data)
+                 if d.vector == "qr")
+    assert delta.verdict == rd.DELTA_UNMEASURED
+
+
+def test_an_exercised_vector_never_predicted_is_reported():
+    """Dropping either side would let the comparison quietly shrink to the
+    cases that happen to agree."""
+    data, _ = sheet({"qr": ["no_telemetry"]})
+    delta = next(d for d in rd.overconfidence(predictions(), data)
+                 if d.vector == "qr")
+    assert delta.verdict == rd.DELTA_UNPREDICTED
+
+
+@pytest.mark.parametrize("wrong", ["detected", "maybe", True, 3, []])
+def test_a_prediction_this_version_does_not_know_is_refused(wrong):
+    data, _ = sheet({"usb": ["alerted"]})
+    with pytest.raises(rd.DetectError):
+        rd.overconfidence(predictions(usb=wrong), data)
+
+
+def test_a_prediction_dated_after_the_hits_is_called_out():
+    """A prediction recorded after the results is not a prediction, and
+    this is the one thing the artifacts can check for themselves."""
+    data, _ = sheet({"usb": ["alerted"]},
+                    times={"r1": "2026-11-20T10:00:00Z"})
+    late = predictions(usb="alerted")
+    late["generated"] = "2026-11-25T10:00:00Z"
+    assert "not a prediction" in rd.prediction_was_late(late, data)
+
+
+def test_a_prediction_dated_before_the_hits_says_nothing():
+    data, _ = sheet({"usb": ["alerted"]},
+                    times={"r1": "2026-11-20T10:00:00Z"})
+    early = predictions(usb="alerted")
+    early["generated"] = "2026-11-01T09:00:00Z"
+    assert rd.prediction_was_late(early, data) == ""
+
+
+def test_the_lateness_check_is_reported_not_enforced():
+    """The clock may be wrong and the sheet may have been regenerated.
+    Calling an honest team dishonest over a timestamp would be worse than
+    the thing the check guards, so it returns a sentence rather than
+    raising."""
+    data, _ = sheet({"usb": ["alerted"]})
+    late = predictions(usb="alerted")
+    late["generated"] = "2026-11-25T10:00:00Z"
+    assert isinstance(rd.prediction_was_late(late, data), str)
+    assert rd.overconfidence(late, data)
+
+
+def test_a_prediction_sheet_round_trips_through_its_loader(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps(rd.prediction_skeleton()), encoding="utf-8")
+    assert len(rd.load_predictions(path)["rows"]) == len(rd.VECTORS)
+
+
+def test_an_outcome_sheet_is_not_a_prediction_sheet(tmp_path):
+    """The two artifacts are nearly the same shape, which is exactly why
+    each is validated on its own name."""
+    path = tmp_path / "mix.json"
+    data, _ = sheet({"usb": ["alerted"]})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(rd.DetectError) as exc:
+        rd.load_predictions(path)
+    assert "not a prediction sheet" in str(exc.value)
+    path.write_text(json.dumps(rd.prediction_skeleton()), encoding="utf-8")
+    with pytest.raises(rd.DetectError) as exc:
+        rd.load_outcomes(path)
+    assert "not a detection outcomes file" in str(exc.value)
+
+
+# ---- detection decay ------------------------------------------------------
+
+@pytest.mark.parametrize("before,after,verdict", [
+    (["alerted", "alerted"], ["logged", "logged"], "regressed"),
+    (["logged"], ["no_telemetry"], "regressed"),
+    (["logged", "logged"], ["alerted", "logged"], "improved"),
+    (["alerted", "logged"], ["alerted", "no_telemetry"], "held"),
+    (["alerted"], ["alerted"], "held"),
+])
+def test_the_best_outcome_achieved_survives_a_small_sample(before, after,
+                                                           verdict):
+    """Robust with four hits, which is what a real engagement has. This is
+    the signal worth gating on."""
+    now, _ = sheet({"usb": after})
+    then, _ = sheet({"usb": before})
+    drift = next(d for d in rd.compare_outcomes(now, then)
+                 if d.vector == "usb")
+    assert drift.verdict == verdict, drift.detail
+
+
+def test_twice_the_hits_with_twice_the_alerts_has_not_got_worse():
+    """A gate that goes red when an exercise grows is a gate somebody
+    switches off, and a switched-off gate catches nothing."""
+    then, _ = sheet({"usb": ["alerted"] * 3 + ["logged"] * 2})
+    now, _ = sheet({"usb": ["alerted"] * 6 + ["logged"] * 4})
+    drift = next(d for d in rd.compare_outcomes(now, then)
+                 if d.vector == "usb")
+    assert drift.verdict == rd.DECAY_HELD
+
+
+def test_the_same_hits_with_half_the_alerts_has():
+    then, _ = sheet({"usb": ["alerted"] * 4 + ["logged"]})
+    now, _ = sheet({"usb": ["alerted"] * 2 + ["logged"] * 3})
+    drift = next(d for d in rd.compare_outcomes(now, then)
+                 if d.vector == "usb")
+    assert drift.verdict == rd.DECAY_REGRESSED
+    assert "80%" in drift.detail and "40%" in drift.detail
+
+
+def test_rates_are_not_compared_below_the_sample_floor():
+    then, _ = sheet({"usb": ["alerted", "logged"]})
+    now, _ = sheet({"usb": ["alerted", "alerted"]})
+    drift = next(d for d in rd.compare_outcomes(now, then)
+                 if d.vector == "usb")
+    assert drift.verdict == rd.DECAY_HELD
+    assert f"{rd.MIN_RATE_SAMPLE} needed" in drift.detail
+
+
+def test_a_vector_that_stopped_being_exercised_is_not_one_that_held():
+    then, _ = sheet({"usb": ["alerted"], "qr": ["no_telemetry"]})
+    now, _ = sheet({"usb": ["alerted"]})
+    drift = next(d for d in rd.compare_outcomes(now, then) if d.vector == "qr")
+    assert drift.verdict == rd.DECAY_UNCOMPARABLE
+    assert "stopped being checked" in drift.detail
+
+
+def test_a_newly_exercised_vector_is_uncomparable_not_an_improvement():
+    then, _ = sheet({"usb": ["alerted"]})
+    now, _ = sheet({"usb": ["alerted"], "qr": ["alerted"]})
+    drift = next(d for d in rd.compare_outcomes(now, then) if d.vector == "qr")
+    assert drift.verdict == rd.DECAY_UNCOMPARABLE
+
+
+# ---- the measured ATT&CK layer -------------------------------------------
+
+def test_the_exercise_layer_still_says_what_it_always_said():
+    """It is titled "awareness-test coverage", its description says
+    "Techniques exercised", and its legend says "Exercised by ColdLight".
+    score 100 is a claim about this tool, labelled as such in three places,
+    and nothing here changes it."""
+    layer = rd.navigator_layer()
+    assert all(t["score"] == 100 for t in layer["techniques"])
+    assert "exercised" in layer["description"].lower()
+    assert "ATTEMPTED" in layer["description"]
+
+
+def test_the_measured_layer_scores_the_share_that_alerted():
+    data, _ = sheet({"usb": ["alerted", "alerted", "logged", "no_telemetry"]})
+    layer = rd.navigator_layer(outcomes=data)
+    tile = next(t for t in layer["techniques"] if t["techniqueID"] == "T1091")
+    assert tile["score"] == 50
+    assert "2 of 4" in tile["comment"]
+
+
+def test_a_technique_with_no_recorded_outcome_is_off_the_gradient():
+    """Scoring it 0 would put "nobody checked" at the same place on the
+    gradient as "nobody caught it", which is the distinction this whole
+    tool exists to keep."""
+    data, _ = sheet({"usb": ["alerted"]})
+    layer = rd.navigator_layer(outcomes=data)
+    tile = next(t for t in layer["techniques"]
+                if t["techniqueID"] == "T1566.002")
+    assert "score" not in tile
+    assert tile["color"] == rd.UNKNOWN_COLOR
+    assert "either way" in tile["comment"]
+
+
+def test_the_two_layers_cannot_be_mistaken_for_each_other():
+    data, _ = sheet({"usb": ["alerted"]})
+    exercise = rd.navigator_layer()
+    measured = rd.navigator_layer(outcomes=data)
+    assert exercise["name"] != measured["name"]
+    assert exercise["gradient"]["colors"] != measured["gradient"]["colors"]
+    assert "CAUGHT" in measured["description"]
+    assert any("no outcome recorded" in item["label"]
+               for item in measured["legendItems"])
+
+
+def test_a_technique_exercised_by_two_vectors_counts_both():
+    data, _ = sheet({"link": ["alerted"], "qr": ["no_telemetry"]})
+    layer = rd.navigator_layer(outcomes=data)
+    tile = next(t for t in layer["techniques"]
+                if t["techniqueID"] == "T1566.002")
+    assert tile["score"] == 50
+    assert "1 of 2" in tile["comment"]
+
+
+def test_the_layer_json_is_valid_json_in_both_modes():
+    data, _ = sheet({"usb": ["alerted"]})
+    for outcomes in (None, data):
+        assert json.loads(rd.navigator_json(outcomes=outcomes))["techniques"]
+
+
+# ---- the composed report --------------------------------------------------
+
+def test_the_report_omits_the_sections_its_data_cannot_carry():
+    """A report that prints "mean time to detect: -" teaches the reader to
+    skim past the sections that do have numbers."""
+    data, _ = sheet({"usb": ["logged"]})
+    text = rd.purple_report(data)
+    assert "Time to alert" not in text
+    assert "Predicted against measured" not in text
+    assert "Against the last exercise" not in text
+
+
+def test_the_report_states_why_a_rate_is_absent():
+    data, _ = sheet({"usb": ["alerted", "logged"]})
+    assert f"{rd.MIN_RATE_SAMPLE}+" in rd.purple_report(data)
+
+
+def test_the_report_carries_the_latency_denominator_in_words():
+    data, _ = sheet({"usb": ["alerted", "logged"]})
+    data["rows"][0]["alerted_at"] = "2026-11-20T10:01:00Z"
+    text = rd.purple_report(data)
+    assert "not over all hits, and not over all that alerted" in text
+
+
+def test_the_report_grows_the_sections_its_data_supports():
+    # The earlier exercise alerted on everything and this one on nothing,
+    # so the best achieved genuinely falls. An earlier draft used a case
+    # where one hit still alerted, which correctly reads as held.
+    data, _ = sheet({"usb": ["logged", "logged"]})
+    then, _ = sheet({"usb": ["alerted", "alerted"]})
+    text = rd.purple_report(data, predictions=predictions(usb="alerted"),
+                            previous=then)
+    assert "Predicted against measured" in text
+    assert "overconfident" in text or "not one of" in text
+    assert "Against the last exercise" in text
+    assert "detect LESS than they did" in text

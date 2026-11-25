@@ -281,8 +281,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         if not p.is_file():
             print(f"  skip (not found): {logpath}")
             continue
-        new, seen = rr.ingest_jsonl(conn, p)
-        print(f"  ingested {logpath}: {new} new of {seen} records")
+        new, seen = rr.ingest_jsonl(conn, p, vector=args.vector)
+        print(f"  ingested {logpath}: {new} new of {seen} records "
+              f"as vector '{args.vector}'")
 
     stats = rr.compute_stats(conn)
     print()
@@ -940,8 +941,23 @@ def cmd_detect_rules(args: argparse.Namespace) -> int:
 def cmd_detect_navigator(args: argparse.Namespace) -> int:
     import coldlight_detect as rd
 
-    Path(args.out).write_text(rd.navigator_json(args.name), encoding="utf-8")
+    outcomes = None
+    if args.outcomes:
+        try:
+            outcomes = rd.load_outcomes(args.outcomes)
+        except rd.DetectError as exc:
+            print(f"error: {exc}")
+            return 2
+
+    Path(args.out).write_text(rd.navigator_json(args.name, outcomes),
+                              encoding="utf-8")
     print(f"ATT&CK Navigator layer written to {args.out}")
+    if outcomes is None:
+        print("This layer shows what ColdLight EXERCISES, not what anyone "
+              "detected. Pass --outcomes to render the measured one.")
+    else:
+        print("This layer shows what was CAUGHT. Grey techniques had no "
+              "outcome recorded, which is not the same as a miss.")
     print("Load it at https://mitre-attack.github.io/attack-navigator/ "
           "(Open Existing Layer -> Upload from local).")
     return 0
@@ -1013,26 +1029,81 @@ def cmd_detect_outcomes(args: argparse.Namespace) -> int:
         if not args.include_excluded:
             hits = [h for h in hits if not h.get("excluded")]
 
+    # Every extra artifact is loaded before anything is printed, so a bad
+    # path fails the command rather than half-printing a report.
     try:
-        summary = rd.summarise_outcomes(rd.load_outcomes(args.file), hits)
+        data = rd.load_outcomes(args.file)
+        summary = rd.summarise_outcomes(data, hits)
+        predictions = (rd.load_predictions(args.predictions)
+                       if args.predictions else None)
+        previous = (rd.load_outcomes(args.no_worse_than)
+                    if args.no_worse_than else None)
     except rd.DetectError as exc:
         print(f"error: {exc}")
         return 2
 
+    cfg = _maybe_config(args.config)
+
     if args.format == "json":
         import json
 
-        print(json.dumps(summary.to_dict(), indent=2))
+        payload = summary.to_dict()
+        payload["by_vector"] = {v: o.to_dict()
+                                for v, o in rd.by_vector(data).items()}
+        payload["latency"] = rd.detection_latency(data).to_dict()
+        payload["shift"] = rd.shift_coverage(data).to_dict()
+        payload["control"] = [
+            {"vector": v.vector, "verdict": v.verdict, "control": v.control,
+             "detail": v.detail} for v in rd.control_verdicts(data)]
+        payload["inert_rules"] = [
+            {"filename": i.filename, "source": i.source, "reason": i.reason,
+             "demonstrated": i.demonstrated}
+            for i in rd.inert_rules(data, cfg)]
+        payload["unfired_rules"] = [
+            {"run_id": run_id, "rules": [r.filename for r in rules]}
+            for run_id, rules in rd.unfired_rules(data, cfg)]
+        if predictions is not None:
+            payload["predicted_vs_measured"] = [
+                d.to_dict() for d in rd.overconfidence(predictions, data)]
+            payload["prediction_late"] = rd.prediction_was_late(predictions,
+                                                                data)
+        if previous is not None:
+            payload["drift"] = [d.to_dict()
+                                for d in rd.compare_outcomes(data, previous)]
+        print(json.dumps(payload, indent=2))
     else:
-        print(rd.outcome_report(summary))
+        print(rd.purple_report(data, predictions=predictions,
+                               previous=previous, cfg=cfg, hits=hits))
 
-    # Exit 1 only on a recorded miss. An unanswered sheet is not a failure of
-    # the blue team, it is an absence of evidence -- and the assurance ledger
-    # is where that absence is meant to be visible, not an exit code here.
+    # Both gates evaluate and both print. An unanswered sheet trips neither:
+    # it is an absence of evidence rather than the blue team failing, and the
+    # assurance ledger is where that absence belongs.
+    failed = False
     if args.fail_on_miss and summary.missed:
         print(f"\nFAIL: {summary.missed} validated hit(s) would not have "
               f"reached a human.")
-        return 1
+        failed = True
+    if previous is not None:
+        worse = [d for d in rd.compare_outcomes(data, previous)
+                 if d.verdict == rd.DECAY_REGRESSED]
+        if worse:
+            print(f"\nFAIL: {len(worse)} vector(s) detect less than they did "
+                  f"in {args.no_worse_than}.")
+            failed = True
+    return 1 if failed else 0
+
+
+def cmd_detect_predict(args: argparse.Namespace) -> int:
+    """Write the sheet the blue team fills in BEFORE the exercise."""
+    import coldlight_detect as rd
+
+    cfg = _maybe_config(args.config)
+    _write_json(args.json, rd.prediction_skeleton(cfg))
+    print(f"Prediction sheet written. Set \"predicted\" for each vector "
+          f"(alerted / logged / no_telemetry) BEFORE the exercise runs, then "
+          f"pass it to `detect outcomes --predictions`. A prediction recorded "
+          f"after the results is not a prediction, and the comparison says so "
+          f"when the timestamps show it.")
     return 0
 
 
@@ -1675,6 +1746,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_report = sub.add_parser("report", help="summarize hits (from the DB and/or JSONL logs)")
     p_report.add_argument("--db", default="hits.db", help="SQLite path (default hits.db)")
+    p_report.add_argument("--vector", default="usb",
+                          choices=["usb", "link", "qr"],
+                          help="which vector the ingested logs came from "
+                               "(default usb -- this path exists for logs "
+                               "collected off the sticks)")
     p_report.add_argument("--ingest", nargs="*", metavar="LOG",
                           help="JSONL hit logs to import first (e.g. collected from USBs)")
     p_report.add_argument("--csv", default=None, help="also export all hits to this CSV")
@@ -1914,6 +1990,9 @@ def build_parser() -> argparse.ArgumentParser:
         "navigator", help="emit an ATT&CK Navigator layer (JSON)")
     p_nav.add_argument("--out", default="attack_layer.json")
     p_nav.add_argument("--name", default=None, help="layer name")
+    p_nav.add_argument("--outcomes", default=None, metavar="OUTCOMES.json",
+                       help="render what was CAUGHT instead of what was "
+                            "exercised, from a filled-in outcome sheet")
     p_nav.set_defaults(func=cmd_detect_navigator)
 
     p_check = detect_sub.add_parser(
@@ -1950,7 +2029,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--fail-on-miss", action="store_true",
                        help="exit 1 if any validated hit would not have "
                             "reached a human")
+    p_out.add_argument("--config", default=None, help="campaign.toml")
+    p_out.add_argument("--predictions", default=None,
+                       metavar="PREDICTIONS.json",
+                       help="compare against what the blue team predicted "
+                            "before the exercise")
+    p_out.add_argument("--no-worse-than", default=None,
+                       metavar="OUTCOMES.json",
+                       help="exit 1 if any vector detects less than it did "
+                            "in this earlier outcome sheet")
     p_out.set_defaults(func=cmd_detect_outcomes)
+
+    p_pred = detect_sub.add_parser(
+        "predict",
+        help="write the sheet the blue team fills in BEFORE the exercise")
+    p_pred.add_argument("--json", default="predictions.json",
+                        metavar="PREDICTIONS.json",
+                        help="where to write it (default predictions.json)")
+    p_pred.add_argument("--config", default=None, help="campaign.toml")
+    p_pred.set_defaults(func=cmd_detect_predict)
 
     # --- VEX: tell downstream which findings actually apply ---------------
 

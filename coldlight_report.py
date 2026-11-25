@@ -91,8 +91,18 @@ def insert_hit(conn: sqlite3.Connection, record: dict, excluded: bool = False,
     return cur.rowcount > 0
 
 
-def ingest_jsonl(conn: sqlite3.Connection, path: str | Path) -> tuple[int, int]:
-    """Load a payload JSONL log into the DB. Returns (new_rows, lines_seen)."""
+def ingest_jsonl(conn: sqlite3.Connection, path: str | Path,
+                 vector: str = "usb") -> tuple[int, int]:
+    """Load a payload JSONL log into the DB. Returns (new_rows, lines_seen).
+
+    The vector is the CALLER's to state, not the record's: a payload has no
+    idea whether it was reached from a stick, a link or a printed QR code,
+    and a field it filled in itself would be a guess. It defaults to usb
+    because this path exists for logs collected off the sticks -- but it
+    defaulted to usb with no way to say otherwise, which meant a link or QR
+    campaign ingested offline was reported as a USB one, and every
+    per-vector detection figure with it.
+    """
     new = seen = 0
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -104,7 +114,7 @@ def ingest_jsonl(conn: sqlite3.Connection, path: str | Path) -> tuple[int, int]:
             continue
         seen += 1
         rec.setdefault("received_utc", rec.get("timestamp_utc", ""))
-        if insert_hit(conn, rec):
+        if insert_hit(conn, rec, vector=vector):
             new += 1
     return new, seen
 

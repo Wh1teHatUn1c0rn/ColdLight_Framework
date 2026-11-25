@@ -112,3 +112,41 @@ def test_purge_requires_criterion():
     import pytest
     with pytest.raises(ValueError):
         rr.purge(_conn())
+# ---------------------------------------------------------------------------
+# Which vector a log came from
+#
+# ingest_jsonl recorded every hit as usb with no way to say otherwise, so a
+# link or QR campaign ingested offline was reported as a USB one -- and with
+# it every per-vector detection figure. The vector is the CALLER's to state:
+# a payload has no idea whether it was reached from a stick, a link or a
+# printed code, and a field it filled in itself would be a guess.
+# ---------------------------------------------------------------------------
+
+def test_ingest_records_the_vector_it_was_told(tmp_path):
+    log = tmp_path / "hits.jsonl"
+    log.write_text(json.dumps(_hit("v1")), encoding="utf-8")
+    conn = _conn()
+    rr.ingest_jsonl(conn, log, vector="link")
+    assert [h["vector"] for h in rr.all_hits(conn)] == ["link"]
+
+
+def test_ingest_still_defaults_to_usb(tmp_path):
+    """This path exists for logs collected off the sticks, so the default
+    is unchanged -- it was the absence of any alternative that was wrong."""
+    log = tmp_path / "hits.jsonl"
+    log.write_text(json.dumps(_hit("v2")), encoding="utf-8")
+    conn = _conn()
+    rr.ingest_jsonl(conn, log)
+    assert [h["vector"] for h in rr.all_hits(conn)] == ["usb"]
+
+
+def test_a_vector_in_the_record_is_not_trusted(tmp_path):
+    """A payload claiming its own vector would be guessing, and a QR scan
+    and a link click reach the identical landing page."""
+    log = tmp_path / "hits.jsonl"
+    record = _hit("v3")
+    record["vector"] = "qr"
+    log.write_text(json.dumps(record), encoding="utf-8")
+    conn = _conn()
+    rr.ingest_jsonl(conn, log, vector="link")
+    assert [h["vector"] for h in rr.all_hits(conn)] == ["link"]
