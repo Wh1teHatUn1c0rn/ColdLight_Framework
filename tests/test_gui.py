@@ -1,0 +1,455 @@
+"""Tests for the campaign console (coldlight_gui).
+
+All of them exercise the half that holds the decisions, which is the half with
+no tkinter in it: what a step will run, why it cannot run yet, and which
+interpreter is allowed to compile a payload. A CI runner has no display, so a
+test that needed a window would be a test nobody runs.
+
+The most important ones here are about the authorization gate. The console's
+whole claim is that it WRAPS the CLI rather than reimplementing it, which is
+what keeps the placeholder refusal and the scope check in force -- so the
+tests pin the delegation itself, not just the happy path.
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import coldlight_gui as gui
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class _Reply:
+    """Stand-in for a CompletedProcess from a candidate interpreter."""
+
+    def __init__(self, returncode=0, stdout=""):
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+def _runner(replies):
+    """A fake subprocess.run that answers from a list, in order.
+
+    Once the list runs out it answers "not a usable Python" rather than
+    raising: find_python is allowed to keep looking, and a test about the
+    first candidate should not also be a test about how many it tries.
+    """
+    queue = list(replies)
+
+    def run(argv, **kwargs):
+        if not queue:
+            return _Reply(1, "")
+        reply = queue.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    return run
+
+
+@pytest.fixture
+def only_the_override(monkeypatch):
+    """Consider exactly one candidate, so the choice is what is under test.
+
+    Which interpreters are OFFERED (the override, COLDLIGHT_PYTHON, sys.
+    executable, the py launcher, PATH) and which one is CHOSEN are separate
+    decisions. Without this the tests would silently depend on whatever
+    Python the machine running them happens to have -- and this machine has
+    one with PyInstaller, which would mask every "nothing found" case.
+    """
+    monkeypatch.setattr(gui, "_candidates",
+                        lambda override: [[override]] if override else [])
+
+
+def _good(version="3.14.0", pyi=True):
+    return _Reply(0, f"COLDLIGHT_PY {version}\nCOLDLIGHT_PYI {pyi}\n")
+
+
+def _usable(path="python"):
+    return gui.Interpreter(argv=(path,), version="3.14.0", has_pyinstaller=True)
+
+
+def _state(**kw):
+    base = dict(config=str(ROOT / "campaign.toml"), name="demo",
+                ingest_token="i" * 24, admin_token="d" * 24,
+                qr_base_url="https://collector.example", qr_campaign="c1")
+    base.update(kw)
+    return gui.State(**base)
+
+
+# ---------------------------------------------------------------------------
+# The authorization gate
+# ---------------------------------------------------------------------------
+
+def test_build_does_not_offer_to_skip_the_gate_by_default():
+    """--allow-placeholders is what lets an unedited template through, and the
+    whole authorization gate rests on it being absent unless somebody asked.
+    A GUI that passed it to avoid an error dialog would silently turn the
+    refusal off for every operator who never saw the flag."""
+    argv = gui.argv_for(gui.STEPS_BY_KEY["build"], _state(), _usable())
+    assert "--allow-placeholders" not in argv
+
+
+def test_allow_placeholders_appears_only_when_it_was_asked_for():
+    argv = gui.argv_for(gui.STEPS_BY_KEY["build"],
+                        _state(allow_placeholders=True), _usable())
+    assert "--allow-placeholders" in argv
+
+
+@pytest.mark.parametrize("key,subcommand", [
+    ("new", "new"),
+    ("validate", "validate"),
+    ("build", "build"),
+    ("qr", "qr"),
+    ("serve", "serve"),
+    ("report", "report"),
+])
+def test_every_step_delegates_to_the_cli(key, subcommand):
+    """The console wraps the CLI; it does not reimplement it. Every step has
+    to come out as a call to the real subcommand, because that is what keeps
+    one copy of the validation rules instead of two -- and the copy that
+    drifts is the one that lets something through."""
+    argv = gui.argv_for(gui.STEPS_BY_KEY[key], _state(), _usable())
+    assert subcommand in argv
+    assert argv.index(subcommand) > 0, "the subcommand needs a runner before it"
+
+
+def test_the_console_runs_no_shell():
+    """shell=True would make quoting decide whether an operator's campaign
+    name is an argument or a command. The project's own scanner rates it HIGH;
+    this says why it must never appear here."""
+    source = (ROOT / "coldlight_gui.py").read_text(encoding="utf-8")
+    assert "shell=True" not in source
+
+
+@pytest.mark.parametrize("key", [s.key for s in gui.STEPS])
+def test_a_command_is_a_list_of_strings(key):
+    argv = gui.argv_for(gui.STEPS_BY_KEY[key], _state(), _usable())
+    assert isinstance(argv, list)
+    assert all(isinstance(part, str) for part in argv), argv
+    assert len(argv) >= 3
+
+
+# ---------------------------------------------------------------------------
+# Tokens on screen
+# ---------------------------------------------------------------------------
+
+def test_tokens_are_masked_in_the_echoed_command():
+    """The window prints the command it is about to run, which is the honest
+    thing to do and would otherwise put both tokens into a screenshot."""
+    argv = gui.argv_for(gui.STEPS_BY_KEY["serve"], _state(), _usable())
+    shown = gui.redact(argv)
+    assert "i" * 24 not in shown
+    assert "d" * 24 not in shown
+    assert shown.count("***") == 2
+
+
+def test_redacting_does_not_change_the_command_that_runs():
+    argv = gui.argv_for(gui.STEPS_BY_KEY["serve"], _state(), _usable())
+    before = list(argv)
+    gui.redact(argv)
+    assert argv == before, "redact must copy, not edit the live command"
+
+
+def test_a_secret_flag_with_no_value_does_not_crash():
+    assert gui.redact(["x", "--token"]) == ["x", "--token"]
+
+
+# ---------------------------------------------------------------------------
+# Which interpreter is allowed to compile a payload
+# ---------------------------------------------------------------------------
+
+def test_the_first_candidate_with_pyinstaller_is_used():
+    found = gui.find_python("/opt/py", runner=_runner([_good()]))
+    assert found.usable
+    assert found.argv == ("/opt/py",)
+    assert found.version == "3.14.0"
+
+
+def test_a_python_without_pyinstaller_is_reported_not_used(only_the_override):
+    """Two different failures with two different fixes. "No Python" sends the
+    operator to python.org; "a Python without PyInstaller" sends them to pip.
+    Conflating them sends them to the wrong one."""
+    found = gui.find_python("/opt/py", runner=_runner([_good(pyi=False)]))
+    assert not found.usable
+    assert "PyInstaller" in found.why_not
+    assert "pip install" in found.why_not
+    assert "/opt/py" in found.why_not
+
+
+def test_nothing_found_says_what_to_install(only_the_override):
+    found = gui.find_python("/opt/py", runner=_runner([_Reply(1, "")]))
+    assert not found.usable
+    assert "No Python with PyInstaller" in found.why_not
+    assert "COLDLIGHT_PYTHON" in found.why_not
+
+
+def test_the_two_failures_do_not_share_a_message(only_the_override):
+    no_python = gui.find_python("/opt/py", runner=_runner([_Reply(1, "")]))
+    no_pyi = gui.find_python("/opt/py", runner=_runner([_good(pyi=False)]))
+    assert no_python.why_not != no_pyi.why_not
+
+
+def test_a_stub_that_answers_without_identifying_itself_is_rejected(
+        only_the_override):
+    """`python` on PATH can be a shim that prints an install advert and exits
+    0. Exit status is not identity, so the candidate has to print the markers
+    before it is believed.
+
+    The assertion is about the MESSAGE, not just usability -- and that is the
+    whole test. "Not usable" is already true of any Python without
+    PyInstaller, so checking only that would leave the identity guard proving
+    nothing (a probe showed exactly this). What the guard protects is being
+    told "Python <blank> at /opt/stub has no PyInstaller", which sends the
+    operator to pip install into something that cannot run pip.
+    """
+    found = gui.find_python(
+        "/opt/stub", runner=_runner([_Reply(0, "Python was not found.\n")]))
+    assert not found.usable
+    assert found.version == ""
+    assert found.why_not.startswith("No Python with PyInstaller"), found.why_not
+    assert "has no PyInstaller" not in found.why_not
+
+
+def test_a_candidate_that_cannot_be_executed_is_skipped_not_fatal(
+        only_the_override):
+    found = gui.find_python("/opt/py", runner=_runner([OSError("no such file")]))
+    assert not found.usable
+    assert "/opt/py" in found.tried
+
+
+def test_a_candidate_that_hangs_is_skipped_not_fatal(only_the_override):
+    timeout = subprocess.TimeoutExpired(cmd="py", timeout=gui.PROBE_TIMEOUT)
+    found = gui.find_python("/opt/py", runner=_runner([timeout]))
+    assert not found.usable
+
+
+def test_the_search_reports_what_it_tried(only_the_override):
+    """So an operator can see why their interpreter was passed over, rather
+    than being told only that nothing was found."""
+    found = gui.find_python("/opt/py", runner=_runner([_Reply(1, "")]))
+    assert found.tried
+    assert any("/opt/py" in entry for entry in found.tried)
+
+
+def test_the_candidate_list_prefers_the_launcher_to_whatever_is_on_path(
+        monkeypatch):
+    """The py launcher resolves through the registry to an installation
+    Windows itself recorded. The first python.exe on PATH is whatever a
+    directory earlier in PATH happens to contain, which is a weaker claim
+    about what is about to compile an executable."""
+    monkeypatch.setattr(gui.shutil, "which",
+                        lambda name: f"/fake/{name}")
+    order = [" ".join(c) for c in gui._candidates(None)]
+    assert order.index("/fake/py -3") < order.index("/fake/python")
+
+
+def test_the_console_never_picks_itself_to_build_with(monkeypatch):
+    """A frozen console asked to build through itself would open a second
+    console instead of compiling a payload. `python` can resolve to this exe
+    through a PATH entry or a copied filename, so it is checked for by
+    identity rather than assumed not to happen."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("COLDLIGHT_PYTHON", sys.executable)
+    monkeypatch.setattr(gui.shutil, "which", lambda name: None)
+
+    def never(argv, **kwargs):
+        raise AssertionError(f"the console probed itself: {argv}")
+
+    found = gui.find_python(runner=never)
+    assert not found.usable
+    assert any("this console" in entry for entry in found.tried)
+
+
+def test_describe_names_the_interpreter_and_its_state():
+    assert "PyInstaller present" in _usable("/opt/py").describe()
+    partial = gui.Interpreter(argv=("/opt/py",), version="3.14.0")
+    assert "no PyInstaller" in partial.describe().replace(
+        "PyInstaller is not installed", "no PyInstaller")
+
+
+# ---------------------------------------------------------------------------
+# Why a step cannot run yet
+# ---------------------------------------------------------------------------
+
+def test_build_is_blocked_with_no_usable_interpreter():
+    why = gui.blockers(gui.STEPS_BY_KEY["build"], _state(),
+                       gui.Interpreter(why_not="nothing found"))
+    assert why == ["nothing found"]
+
+
+def test_a_missing_config_is_named_in_the_refusal():
+    """A refusal that does not say which file it wanted is a refusal the
+    operator has to guess at."""
+    why = gui.blockers(gui.STEPS_BY_KEY["validate"],
+                       _state(config="nowhere/campaign.toml"))
+    assert any("nowhere/campaign.toml" in reason for reason in why)
+
+
+def test_every_step_explains_itself_rather_than_greying_out():
+    """Every blocker is a sentence naming what to supply. A disabled control
+    with no reason is indistinguishable from a broken one.
+
+    The length floor is the whole assertion: an empty State blocks almost
+    every step, and a bare "invalid" for any of them would be a control the
+    operator cannot act on. The interpreter's own text is passed through
+    verbatim, so it is posed here as the real thing rather than a placeholder
+    -- asserting the shape of a one-character fixture would have been a test
+    of the fixture."""
+    empty = gui.State()
+    nothing_found = gui.find_python(runner=lambda *a, **k: _Reply(1, ""))
+    seen = 0
+    for step in gui.STEPS:
+        for reason in gui.blockers(step, empty, nothing_found):
+            seen += 1
+            assert len(reason.strip()) > 10, (step.key, reason)
+    assert seen >= len(gui.STEPS) - 1, "an empty config should block nearly everything"
+
+
+def test_serve_will_not_let_one_token_do_both_jobs():
+    """serve() itself refuses this, and the console must not invite it. The
+    ingest token ships on every stick, so it must never read results."""
+    same = "s" * 24
+    why = gui.blockers(gui.STEPS_BY_KEY["serve"],
+                       _state(ingest_token=same, admin_token=same))
+    assert any("must differ" in reason for reason in why)
+
+
+def test_serve_needs_an_ingest_token():
+    why = gui.blockers(gui.STEPS_BY_KEY["serve"], _state(ingest_token=""))
+    assert any("ingest token" in reason for reason in why)
+
+
+def test_serve_accepts_an_empty_dashboard_token():
+    """Empty means "generate one and print it", which is the better default --
+    so it must not be treated as a mistake."""
+    why = gui.blockers(gui.STEPS_BY_KEY["serve"], _state(admin_token=""))
+    assert why == []
+
+
+@pytest.mark.parametrize("port", ["", "abc", "0", "70000", "-1", "8080.5"])
+def test_a_port_that_is_not_a_port_is_refused(port):
+    why = gui.blockers(gui.STEPS_BY_KEY["serve"], _state(port=port))
+    assert any("Port must be" in reason for reason in why)
+
+
+def test_new_needs_a_name():
+    why = gui.blockers(gui.STEPS_BY_KEY["new"], _state(name="   "))
+    assert any("name" in reason for reason in why)
+
+
+def test_a_blocked_step_builds_no_half_command():
+    """Better to raise than to hand a subprocess an argv with a hole in it."""
+    with pytest.raises(ValueError):
+        gui.argv_for(gui.STEPS_BY_KEY["build"], _state(),
+                     gui.Interpreter(why_not="nothing found"))
+
+
+# ---------------------------------------------------------------------------
+# The frozen asymmetry
+# ---------------------------------------------------------------------------
+
+def test_from_source_every_step_goes_through_coldlight_py():
+    prefix = gui.cli_prefix()
+    assert prefix[0] == sys.executable
+    assert prefix[1].endswith("coldlight.py")
+
+
+def test_frozen_steps_reinvoke_the_exe_as_the_cli(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert gui.cli_prefix() == [sys.executable, gui.CLI_FLAG]
+
+
+def test_build_from_source_uses_the_located_interpreter():
+    prefix = gui.build_prefix(_usable("/opt/py"))
+    assert prefix[0] == "/opt/py"
+    assert prefix[1].endswith("coldlight.py")
+
+
+def test_a_frozen_build_runs_the_bundle_not_the_exe(monkeypatch, tmp_path):
+    """The one step a frozen console cannot do itself. It has to hand a real
+    interpreter something on disk, and the single-file bundle is that thing --
+    it writes the payload sources out when asked to build, which is exactly
+    what PyInstaller needs."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    (tmp_path / gui.BUNDLE_NAME).write_text("# bundle\n", encoding="utf-8")
+
+    prefix = gui.build_prefix(_usable("/opt/py"))
+    assert prefix[0] == "/opt/py"
+    assert prefix[1].endswith(gui.BUNDLE_NAME)
+    assert sys.executable not in prefix
+
+
+def test_a_frozen_build_without_the_bundle_says_so(monkeypatch, tmp_path):
+    """Rather than running something that cannot work and reporting whatever
+    PyInstaller says about a file that is not there."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(gui, "HERE", tmp_path)
+
+    with pytest.raises(gui.MissingRunner) as caught:
+        gui.build_prefix(_usable("/opt/py"))
+    assert gui.BUNDLE_NAME in str(caught.value)
+    assert "build_gui.py" in str(caught.value)
+
+
+def test_build_refuses_an_unusable_interpreter():
+    with pytest.raises(gui.MissingRunner):
+        gui.build_prefix(gui.Interpreter(why_not="nothing found"))
+
+
+# ---------------------------------------------------------------------------
+# Structure
+# ---------------------------------------------------------------------------
+
+def test_the_workflow_is_in_order_and_described():
+    assert [s.key for s in gui.STEPS] == [
+        "new", "validate", "build", "qr", "serve", "report"]
+    for step in gui.STEPS:
+        assert step.label and step.blurb
+        assert len(step.blurb) > 30, f"{step.key} needs a real explanation"
+
+
+def test_only_build_needs_an_interpreter():
+    """If another step grew that requirement, the frozen console would stop
+    working for it with no sign in the window."""
+    assert [s.key for s in gui.STEPS if s.needs_python] == ["build"]
+
+
+def test_the_window_can_actually_be_built(monkeypatch):
+    """The one test that touches the view half, and the only one needing a
+    display. Everything above launch() is tested with no tkinter at all,
+    which is the point of the split -- but that leaves the widget
+    construction uncovered, and a typo in a grid() call or a StringVar read
+    under a key that moved would surface the first time somebody
+    double-clicked the exe.
+
+    mainloop is replaced, so the window is built, wired and torn down without
+    being shown or waiting for input. find_python is replaced too: a test
+    should not go searching the machine for interpreters.
+    """
+    tk = pytest.importorskip("tkinter")
+    try:
+        probe = tk.Tk()
+    except Exception as exc:                 # pragma: no cover - headless CI
+        pytest.skip(f"no display available: {exc}")
+    probe.destroy()
+
+    entered = []
+    monkeypatch.setattr(tk.Tk, "mainloop", lambda self: entered.append(True))
+    monkeypatch.setattr(
+        gui, "find_python",
+        lambda *a, **k: gui.Interpreter(why_not="not searched during a test"))
+
+    assert gui.launch([]) == 0
+    assert entered == [True], "the window was built but never entered its loop"
+
+
+def test_the_cli_passthrough_flag_is_documented():
+    """An operator debugging a frozen console has to be able to run the same
+    thing by hand, so the flag is in the docstring rather than hidden."""
+    assert gui.CLI_FLAG in (gui.__doc__ or "")

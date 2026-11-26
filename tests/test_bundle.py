@@ -99,6 +99,22 @@ def test_digest_changes_when_a_module_is_renamed(bundler):
 # The generated file
 # ---------------------------------------------------------------------------
 
+def test_every_module_on_disk_is_in_the_bundle(bundler):
+    """The other direction, which is the one that bites.
+
+    MODULES is written by hand, so a new module is not missing from the
+    bundle loudly -- it is missing silently, and only shows up as an
+    ImportError on whatever machine someone copied the single file to. That
+    is also the machine where it is hardest to fix.
+
+    No exceptions list: every coldlight*.py on disk belongs in the bundle. If
+    one ever should not, this is where saying so belongs.
+    """
+    on_disk = {path.stem for path in ROOT.glob("coldlight*.py")}
+    missing = sorted(on_disk - set(bundler.MODULES))
+    assert not missing, f"modules on disk but not in the bundle: {missing}"
+
+
 def test_module_and_asset_lists_are_present_on_disk(bundler):
     for name in bundler.MODULES:
         assert (ROOT / f"{name}.py").is_file(), name

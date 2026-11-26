@@ -50,6 +50,11 @@ dev = [
 [project.scripts]
 coldlight = "coldlight:main"
 
+# A gui-script rather than a script: on Windows this gets a launcher that
+# opens no console window, which is the point of a window.
+[project.gui-scripts]
+coldlight-gui = "coldlight_gui:main"
+
 [project.urls]
 Documentation = "https://github.com/Wh1teHatUn1c0rn/ColdLight_Framework#readme"
 Source = "https://github.com/Wh1teHatUn1c0rn/ColdLight_Framework"
@@ -82,6 +87,7 @@ py-modules = [
     "coldlight_detect",
     "coldlight_ioc",
     "coldlight_engagement",
+    "coldlight_gui",
     "coldlight_mail",
     "coldlight_qr",
     "coldlight_report",

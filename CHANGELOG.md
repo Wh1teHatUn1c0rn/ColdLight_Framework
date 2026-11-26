@@ -124,6 +124,69 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **A campaign console, and a Windows executable of it.** Six tabs in the
+  order the work happens — create, check, compile and stage, QR poster,
+  collect, read results — reached with `coldlight gui`, or by double-clicking
+  `dist/coldlight-gui.exe` after `python build_gui.py --verify`.
+
+  It **wraps the CLI rather than reimplementing it**: every step runs the same
+  entry point a terminal would call, as a child process, and prints the exact
+  command first with the tokens masked. That is what keeps the authorization
+  gate and the placeholder refusal in one place instead of two, and the copy
+  that drifts is always the one that lets something through.
+  `--allow-placeholders` is a labelled checkbox that says it skips the
+  authorization check — never a default, with a test and a mutation probe
+  holding it there.
+
+  The module is in two halves and the split is what makes it testable. The
+  half with the decisions in it imports no tkinter, so a runner with no
+  display still exercises what a step will run, why it cannot run yet, and
+  which interpreter is allowed to compile a payload. 53 tests, 16 probes.
+
+  THE FROZEN ASYMMETRY, which is the interesting part. `coldlight build`
+  compiles the payload with `[sys.executable, "-m", "PyInstaller", ...]`, and
+  inside a frozen exe `sys.executable` is the exe — so that line would
+  relaunch the console rather than compile anything. Every step except
+  `build` therefore re-invokes the exe with `--cli`; `build` runs the
+  embedded single-file bundle under an interpreter located at run time. The
+  bundle already materialises the payload sources on disk when asked to
+  build, which is exactly what PyInstaller needs and exactly why that code
+  was there.
+
+  That interpreter is verified rather than trusted. A candidate must print
+  two markers before it is believed, because `python` on PATH can be a shim
+  that prints an advert and exits 0 — exit status is not identity. The `py`
+  launcher is preferred over PATH, the chosen interpreter is named in the
+  window, and the console is checked for by identity so it can never be
+  picked to build with itself. "No Python at all" and "a Python without
+  PyInstaller" stay separate messages: different fixes, and conflating them
+  sends the operator to the wrong one.
+
+  `build_gui.py --verify` exists for a specific doubt. A windowed build has
+  no console and a windowed Python on Windows can come up with `sys.stdout`
+  set to None, which would break every step while the exe still launched and
+  looked fine. So it runs the frozen exe with `--cli --version` through a
+  pipe and fails if nothing comes back. It came back: 3/3 on PyInstaller
+  6.22.3, 34 MB.
+
+  Two tests caught things worth keeping. A probe showed my stub-rejection
+  test proving nothing — it asserted only "not usable", which the PyInstaller
+  check satisfies by itself, so the identity guard was unheld; it now asserts
+  the message, because the real damage is telling an operator to pip install
+  into something that cannot run pip. And my own docstring contained the
+  literal `shell=True` while explaining why the module must never use it,
+  which `CMD-SHELL-TRUE` matches on any non-comment line — docstrings
+  included — so the sentence would have made this file a HIGH finding in the
+  project's own CI gate.
+
+  `coldlight_gui` has to be listed in three hand-written places: the parser,
+  `pyproject.toml`'s `py-modules` and the bundle's `MODULES`. `test_cli`
+  already checked the second in both directions. The bundle's was checked in
+  one direction only, so a new module went missing from it silently and
+  surfaced as an ImportError on whatever jump box someone copied the single
+  file to — the one place it is hardest to fix. That test now runs both ways
+  too.
+
 - **The scanner can open a web page.** `.html` was not in the extensions it
   would read, so a scanner carrying four web rules could not look at a web
   page — and a file it never opens produces no findings, which on a report

@@ -5,6 +5,7 @@ ColdLight awareness-test framework CLI.
 Turns the manual "edit source -> run PyInstaller -> stage USB" cycle into one
 config-driven command.
 
+    python coldlight.py gui                     # the same workflow, in a window
     python coldlight.py new <name>              # scaffold campaigns/<name>/campaign.toml
     python coldlight.py validate campaign.toml  # check a config without building
     python coldlight.py build campaign.toml     # validate -> compile exe -> stage USB
@@ -151,6 +152,22 @@ def _stage_usb(cfg: CampaignConfig, exe_path: Path, out_dir: Path,
 # ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    """Open the campaign console.
+
+    Imported here rather than at module scope so that the 23 other commands
+    do not pay for a module they never touch, and so a checkout missing it
+    still runs everything else.
+    """
+    try:
+        import coldlight_gui
+    except ImportError as exc:
+        print(f"error: the console module is not available: {exc}")
+        print("  Everything it does is available from this CLI directly.")
+        return 2
+    return coldlight_gui.launch([])
+
 
 def cmd_new(args: argparse.Namespace) -> int:
     dest_dir = HERE / "campaigns" / args.name
@@ -1743,6 +1760,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version",
                     version=f"ColdLight {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    p_gui = sub.add_parser(
+        "gui", help="open the campaign console (a window, not a terminal)")
+    p_gui.set_defaults(func=cmd_gui)
 
     p_new = sub.add_parser("new", help="scaffold a new campaign config")
     p_new.add_argument("name")

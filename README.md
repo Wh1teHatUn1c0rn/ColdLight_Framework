@@ -44,6 +44,7 @@ No dependencies, no API key, no account. The runtime is stdlib-only.
 git clone https://github.com/Wh1teHatUn1c0rn/ColdLight_Framework
 cd ColdLight_Framework
 
+python coldlight.py gui                 # the campaign workflow, in a window
 python coldlight.py doctor              # will any of this work on this box?
 python coldlight.py scan code .         # insecure patterns + leaked secrets
 python coldlight.py scan deps .         # dependencies vs OSV.dev + CISA KEV
@@ -62,6 +63,8 @@ Security policy, and the list of things this tool will never do, are in
 | File | Purpose |
 |------|---------|
 | `coldlight.py` | **The CLI.** `new` / `validate` / `build` — drives everything. |
+| `coldlight_gui.py` | The campaign console: the `new` → `build` → `serve` → `report` sequence in a window, driving the CLI as a child process (powers `coldlight gui`). |
+| `build_gui.py` | Freezes the console into `dist/coldlight-gui.exe`, with the single-file bundle embedded so it can still build payloads. |
 | `coldlight_config.py` | Campaign config schema, loading, and validation (shared by CLI + payload). |
 | `coldlight_awareness.py` | The payload. Config-driven; logs the run, shows an awareness message, optional beacon. |
 | `campaign.toml` | Campaign config you edit (engagement id, auth ref, sponsor, lure, collector…). |
@@ -98,6 +101,74 @@ Security policy, and the list of things this tool will never do, are in
 | `CHANGELOG.md` | Release notes, including the bugs found and fixed along the way. |
 | `.gitignore` | Excludes campaign results (they contain PII) and signing material; **keeps** `.coldlight/baseline.json`, which is meant to be reviewed. |
 
+## The campaign console
+
+A window, for the half of the work that is a sequence rather than a command:
+
+```bash
+python coldlight.py gui          # from a checkout
+coldlight-gui                    # after pip install
+```
+
+Six tabs in the order you need them — create a campaign, check the config,
+compile and stage, render a QR poster, collect hits, read results. Each one
+runs the CLI as a child process and **prints the exact command first**, with
+the tokens masked, so the window is a way into the tool rather than a layer
+over it.
+
+**It wraps the CLI; it does not reimplement it.** Every step shells out to
+the same entry point a terminal would call, which is what keeps the
+authorization gate, the placeholder refusal and the validation messages in
+one place. A console with its own copy of those rules would be a second copy
+to keep in step, and the copy that drifts is the one that lets something
+through. `--allow-placeholders` is a labelled checkbox that says it skips the
+authorization check and is for a lab — never a default, and there is a test
+and a mutation probe holding that.
+
+A step that cannot run yet says why, in a sentence naming what to supply. A
+greyed-out button with no reason is indistinguishable from a broken one.
+
+### Making it an executable
+
+```bash
+python build_gui.py --verify     # dist/coldlight-gui.exe, then prove it works
+```
+
+One file, no Python needed on the operator's machine — with one exception,
+and it is worth understanding rather than working around.
+
+`coldlight build` compiles the payload by invoking
+`[sys.executable, "-m", "PyInstaller", ...]`. Inside a frozen exe
+`sys.executable` **is the exe**, so that line would relaunch the console
+instead of compiling anything. So the console does two different things:
+
+| step | how a frozen console runs it |
+| --- | --- |
+| everything except `build` | re-invokes itself with `--cli`, which runs the bundled CLI in a child process |
+| `build` | runs the embedded single-file bundle under a real interpreter it locates at run time |
+
+The interpreter is **verified, not trusted**: a candidate has to print two
+markers before it is believed, because `python` on PATH can be a shim that
+prints an install advert and exits 0, and exit status is not identity. The
+`py` launcher is preferred over PATH — it resolves through the registry to an
+installation Windows itself recorded — and whichever one is chosen is named
+in the window, because an operator about to compile an executable should be
+able to see what is going to compile it. The console is also checked for by
+identity and never chosen to build with itself.
+
+"No Python at all" and "a Python without PyInstaller" are reported as
+different things, because they have different fixes and conflating them sends
+the operator to the wrong one. `COLDLIGHT_PYTHON`, or the box on the Build
+tab, overrides the search.
+
+`--verify` is not decoration. A windowed build has no console, and a windowed
+Python on Windows can come up with `sys.stdout` set to None — which would
+break every step while the exe still launched and looked fine, since the
+console reads each child's output through a pipe. So `--verify` runs the
+frozen exe with `--cli --version` through a pipe and fails if nothing comes
+back. It does, on PyInstaller 6.22: 3/3 checks pass.
+
+
 ## Installing
 
 ```bash
@@ -113,7 +184,9 @@ coldlight --version
 an empty virtualenv — `pip list` shows only `pip` and `coldlight` — and running
 those commands from it. Extras are needed for exactly two commands: `build`
 (PyInstaller) and `qr` (qrcode); both say so clearly rather than failing with a
-traceback.
+traceback. `gui` needs neither: tkinter ships with CPython on Windows and
+macOS, and on the Linux distributions that package it separately the console
+says which package to install instead of raising `No module named _tkinter`.
 
 ### One caveat: run `new` and `build` from a checkout
 
