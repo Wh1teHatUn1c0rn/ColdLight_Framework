@@ -84,13 +84,16 @@ PY = frozenset({".py", ".pyw", ".ipynb"})
 JS = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
 # Browser sinks reached from code that only EMITS the script -- a server
 # templating its dashboard, a notebook cell building a widget. See the note on
-# EMBEDS_JS in coldlight_codescan: a rule scoped to .js missed a real DOM-XSS
-# sink in this project's own collector because the script lived in a string.
-EMBEDS_JS = JS | PY
+# CARRIES_JS in coldlight_codescan: script reaches a DOM sink from a file
+# that is JS, one that hosts it inline, or one that emits it as a string, and
+# only the first was covered -- which is how a real DOM-XSS sink survived in
+# this project's own collector, where the script lives in a Python string.
+MARKUP = frozenset({".html", ".htm"})
+CARRIES_JS = JS | PY | MARKUP
 CONFIGISH = frozenset({".yml", ".yaml", ".json", ".toml", ".env", ".cfg",
                        ".ini"})
 
-TEXT_EXTENSIONS = PY | JS | CONFIGISH
+TEXT_EXTENSIONS = PY | JS | CONFIGISH | MARKUP
 
 # Model/artifact formats. Pickle-based formats execute code on load; the
 # safetensors format exists precisely to avoid that.
@@ -227,7 +230,7 @@ RULES: list[AiRule] = [
             r"message|answer|output|generated|markdown)\b"),
         "Render as text, or sanitise with DOMPurify. Model output can contain "
         "markup and script.",
-        owasp="LLM05", cwe="CWE-79", extensions=EMBEDS_JS),
+        owasp="LLM05", cwe="CWE-79", extensions=CARRIES_JS),
 
     # ---- LLM01 prompt injection -----------------------------------------
     AiRule(

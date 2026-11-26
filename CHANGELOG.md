@@ -124,6 +124,47 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **The scanner can open a web page.** `.html` was not in the extensions it
+  would read, so a scanner carrying four web rules could not look at a web
+  page — and a file it never opens produces no findings, which on a report
+  reads exactly like a file with nothing wrong with it.
+
+  Reading it is only half. Every browser-sink rule was scoped to `.js` or to
+  `JS | PY`, so an inline `<script>` would have been read and not checked:
+  the same gap that hid the collector's sink, this time wearing coverage as a
+  disguise. Script reaches a DOM sink three ways — the file **is**
+  JavaScript, the file **hosts** it inline, or the file **emits** it as a
+  string — and only the first was ever covered. The set that expresses that
+  is now `CARRIES_JS` rather than `EMBEDS_JS`, because the old name was
+  already slightly wrong: `.js` does not embed JavaScript, it *is*
+  JavaScript. `XSS-INNERHTML`, `CODE-EVAL`, `CODE-NEW-FUNCTION` and
+  `AI-OUTPUT-TO-INNERHTML` all use it.
+
+  On a four-line page with a bad policy in a `<meta>` tag and three sinks in
+  one `<script>`, the scan now reports `WEB-CSP-UNSAFE-INLINE`,
+  `XSS-INNERHTML`, `CODE-NEW-FUNCTION` and `CODE-EVAL`, each at its own line.
+  Before this it reported nothing, because it never opened the file.
+
+  `CODE-EVAL` was the one I nearly missed. My own inventory of rule scopes
+  printed it as `EMBEDS_JS` when it was really `PY | JS`, because the two
+  sets were *equal* at the time and the lookup checked the alias first. It
+  surfaced only because the page I scanned had an `eval` in it and no finding
+  came back. An alias is invisible while it is still equal to the thing it
+  aliases.
+
+  `WEB-NO-CSP` has a limit on markup worth stating rather than discovering
+  later: the same-line Content-Type requirement that keeps it off prose and
+  off API specs also means a modern page — which declares a charset and
+  nothing else — stays quiet even with no policy at all. Triggering on
+  `<!doctype html>` instead would flag every fragment, partial and email
+  template in a repository, and an email cannot carry a CSP at all. That is
+  the rule that gets switched off within a day and then protects nothing,
+  which is the same reasoning the CI rules use to exclude a decode flag.
+
+  `awareness_message.html` — the page a target sees after a run, shipped
+  inside the payload — is now asserted clean, which was not a statement this
+  scanner could make about any HTML file before.
+
 - **The scanner learnt the three bug classes the collector audit turned up**,
   so a reintroduction fails the build instead of waiting for somebody to read
   the file again. `WEB-CSP-UNSAFE-INLINE` on a directive granting
@@ -491,7 +532,10 @@ All notable changes to ColdLight. Format loosely follows
   test — using the one rule where the scoping was wrong. So the scoping proof
   is kept and moved onto `CODE-NEW-FUNCTION`, where `new Function(src)` in a
   `.py` file genuinely compiles nothing, and the innerHTML assertions are
-  inverted with the reason written into them.
+  inverted with the reason written into them. (That example outgrew itself
+  almost at once — see the HTML entry above. A Python file emitting script
+  compiles a string just as surely as a `.js` file does, so the rule was
+  widened and the scoping proof moved again, to `CMD-NODE-EXEC`.)
 
   Two smaller things fixed while widening it: `\s*=` also matched `==`, so
   reading the property was reported as writing to it, and

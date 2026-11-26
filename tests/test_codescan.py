@@ -219,14 +219,30 @@ def test_python_only_rule_does_not_fire_on_js(tmp_path):
 
 def test_a_js_only_rule_does_not_fire_on_python(tmp_path):
     """Language scoping works -- shown on a rule where scoping is the right
-    answer. `new Function(src)` is a JavaScript constructor; the same
-    characters in a .py file compile nothing and mean nothing."""
-    findings = _scan(tmp_path, "thing.py", "handler = new Function(src)\n")
-    assert "CODE-NEW-FUNCTION" not in _rule_ids(findings)
+    answer and stays right. `child_process.exec` is a Node API: it means
+    nothing in a browser page and nothing in a Python string, so there is no
+    version of this codebase where widening it would help.
+
+    This example has moved once already. It was `new Function(src)`, which
+    turned out NOT to be safely JS-only -- a Python file that emits script
+    and an inline <script> in a page both mean exactly what it says -- so
+    that rule was widened and the scoping proof came here. A rule picked to
+    demonstrate scoping has to be one whose scoping is load-bearing, not one
+    that merely happens to be narrow today."""
+    findings = _scan(tmp_path, "thing.py", "child_process.exec(cmd)\n")
+    assert "CMD-NODE-EXEC" not in _rule_ids(findings)
 
 
 def test_that_same_js_only_rule_fires_on_js(tmp_path):
-    findings = _scan(tmp_path, "thing.js", "const h = new Function(src);\n")
+    findings = _scan(tmp_path, "thing.js", "child_process.exec(cmd);\n")
+    assert "CMD-NODE-EXEC" in _rule_ids(findings)
+
+
+def test_new_function_is_not_js_only(tmp_path):
+    """The rule that used to be this file's example of correct scoping. A
+    Python file emitting script compiles a string just as surely as a .js
+    file does."""
+    findings = _scan(tmp_path, "server.py", 'JS = "new Function(src)"\n')
     assert "CODE-NEW-FUNCTION" in _rule_ids(findings)
 
 
@@ -872,4 +888,113 @@ def test_the_scanner_is_quiet_on_the_code_it_was_derived_from(module, rule):
     somebody to read the file by hand again."""
     ids = {f.rule_id for f in cs.scan_file(_SELF / module)}
     assert rule not in ids, f"{module} has regressed on {rule}"
+
+# ---------------------------------------------------------------------------
+# A web page, which this scanner could not open until now
+# ---------------------------------------------------------------------------
+
+_PAGE = (
+    "<!doctype html>\n"
+    "<html><head>\n"
+    '<meta http-equiv="Content-Security-Policy" '
+    """content="script-src 'self' 'unsafe-inline'">\n"""
+    '</head><body><div id="out"></div>\n'
+    "<script>\n"
+    '  document.getElementById("out").innerHTML = location.hash.slice(1);\n'
+    "  const f = new Function(location.search);\n"
+    "  eval(location.hash);\n"
+    "</script>\n"
+    "</body></html>\n"
+)
+
+
+def test_the_walker_opens_an_html_file_at_all(tmp_path):
+    """Through scan_code, not scan_file: the extension filter lives in the
+    walker, so scan_file would have passed this test before .html was a file
+    this scanner would read. Every web rule was unreachable on a web page,
+    and a scanner that cannot open the file reports nothing wrong with it --
+    which reads exactly like nothing being wrong with it."""
+    (tmp_path / "index.html").write_text(_PAGE, encoding="utf-8")
+    result = cs.scan_code(tmp_path)
+    assert result.files_scanned == 1, "the .html file was not read"
+    assert result.findings
+
+
+@pytest.mark.parametrize("rule,line", [
+    ("WEB-CSP-UNSAFE-INLINE", 3),   # the policy, in a meta tag
+    ("XSS-INNERHTML", 6),           # the sink, in an inline script
+    ("CODE-NEW-FUNCTION", 7),
+    ("CODE-EVAL", 8),
+])
+def test_rules_reach_inside_an_inline_script(tmp_path, rule, line):
+    """Reading the file is half of it. Every browser-sink rule was scoped to
+    .js or to JS|PY, so an inline <script> would have been read and not
+    checked -- the same gap as the one that hid the collector's sink, wearing
+    coverage as a disguise."""
+    (tmp_path / "index.html").write_text(_PAGE, encoding="utf-8")
+    hits = {(f.rule_id, f.line) for f in cs.scan_code(tmp_path).findings}
+    assert (rule, line) in hits, sorted(hits)
+
+
+def test_htm_is_the_same_file(tmp_path):
+    (tmp_path / "legacy.htm").write_text(_PAGE, encoding="utf-8")
+    assert cs.scan_code(tmp_path).files_scanned == 1
+
+
+def test_a_nonce_policy_in_a_meta_tag_is_not_flagged(tmp_path):
+    page = (
+        "<!doctype html>\n<html><head>\n"
+        '<meta http-equiv="Content-Security-Policy" '
+        """content="default-src 'none'; script-src 'nonce-r4nd0m'">\n"""
+        "</head><body></body></html>\n"
+    )
+    (tmp_path / "ok.html").write_text(page, encoding="utf-8")
+    ids = {f.rule_id for f in cs.scan_code(tmp_path).findings}
+    assert "WEB-CSP-UNSAFE-INLINE" not in ids
+
+
+def test_a_legacy_content_type_meta_without_a_policy_is_reported(tmp_path):
+    page = (
+        "<!doctype html>\n<html><head>\n"
+        '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n'
+        "</head><body></body></html>\n"
+    )
+    (tmp_path / "old.html").write_text(page, encoding="utf-8")
+    ids = {f.rule_id for f in cs.scan_code(tmp_path).findings}
+    assert "WEB-NO-CSP" in ids
+
+
+def test_a_page_that_declares_no_content_type_is_not_reported(tmp_path):
+    """The limit of WEB-NO-CSP on markup, stated rather than discovered later.
+    The same-line Content-Type requirement that keeps the rule off prose and
+    off API specs also means a modern page -- which declares its charset and
+    nothing else -- is quiet here even with no policy at all.
+
+    Triggering on `<!doctype html>` instead would flag every fragment,
+    partial and email template in a repository, and an email cannot carry a
+    CSP at all. That is the rule that gets switched off within a day and then
+    protects nothing, which is the same reasoning the CI rules use to exclude
+    a decode flag."""
+    page = (
+        "<!doctype html>\n<html><head>\n"
+        '<meta charset="utf-8">\n<title>Hello</title>\n'
+        "</head><body></body></html>\n"
+    )
+    (tmp_path / "modern.html").write_text(page, encoding="utf-8")
+    ids = {f.rule_id for f in cs.scan_code(tmp_path).findings}
+    assert "WEB-NO-CSP" not in ids
+
+
+def test_the_page_this_project_ships_is_clean():
+    """awareness_message.html is the page a target sees after a run, and it
+    goes out inside the payload. Until .html was readable this assertion was
+    not possible to make at all; now anything that lands in that file fails
+    the build."""
+    page = _SELF / "awareness_message.html"
+    assert page.exists(), "the shipped page moved -- this test is now vacuous"
+    findings = cs.scan_code(page)
+    assert findings.files_scanned == 1, "the page was not read"
+    assert findings.findings == [], [
+        (f.rule_id, f.line) for f in findings.findings]
+
 

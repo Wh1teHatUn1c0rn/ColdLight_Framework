@@ -204,6 +204,27 @@ def test_model_output_into_innerhtml_from_python(tmp_path):
     assert "AI-OUTPUT-TO-INNERHTML" in _ids(findings)
 
 
+def test_the_walker_opens_a_page_too(tmp_path):
+    """Separate from the rule's scope, and separately breakable: the extension
+    filter is in the walker, so widening a rule to markup achieves nothing
+    until .html is a file this module will open. _scan calls scan_file
+    directly and cannot tell the difference."""
+    (tmp_path / "page.html").write_text(
+        "<script>el.innerHTML = completion;</script>\n", encoding="utf-8")
+    result = ai.scan_ai(tmp_path)
+    assert result.files_scanned == 1, "the .html file was not read"
+    assert "AI-OUTPUT-TO-INNERHTML" in _ids(result.findings)
+
+
+def test_model_output_into_innerhtml_inside_a_page(tmp_path):
+    """The third way script reaches a DOM sink: hosted inline in markup. The
+    module could not open a .html file at all before, so this rule was
+    unreachable on the most direct form of the bug it describes."""
+    findings = _scan(tmp_path, "page.html",
+                     "<script>el.innerHTML = completion;</script>\n")
+    assert "AI-OUTPUT-TO-INNERHTML" in _ids(findings)
+
+
 # ---------------------------------------------------------------------------
 # LLM01 / LLM08 prompt injection
 # ---------------------------------------------------------------------------

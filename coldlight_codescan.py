@@ -41,6 +41,11 @@ TEXT_EXTENSIONS = {
     ".go", ".rb", ".php", ".cs", ".sh", ".bash", ".ps1", ".yml", ".yaml",
     ".json", ".ini", ".cfg", ".conf", ".toml", ".env", ".tf", ".tfvars",
     ".properties", ".xml", ".sql", ".c", ".cpp", ".h", ".swift", ".kt",
+    # A scanner with four web rules could not open a web page. Without these
+    # a sink in an inline <script> was unreachable however the rules were
+    # scoped, so `scan code` was quiet about HTML by construction -- which
+    # reads exactly like HTML having nothing wrong with it.
+    ".html", ".htm",
 }
 
 MAX_FILE_BYTES = 2_000_000  # skip anything bigger; it's data, not source
@@ -107,19 +112,23 @@ JS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"})
 CONFIGISH = frozenset({".yml", ".yaml", ".json", ".ini", ".cfg", ".conf",
                        ".toml", ".env", ".properties", ".tf", ".tfvars", ".xml"})
 
-# JavaScript does not only live in .js files. A server that renders its own
-# dashboard ships the script inside a string, and a sink rule scoped to .js
-# cannot see it -- which is precisely how a DOM-XSS sink survived in this
-# project's own collector until somebody read the file by hand. The same
-# bytes, saved as .js, were flagged by the rule that already existed.
+MARKUP = frozenset({".html", ".htm"})
+
+# Browser script arrives three ways, and a sink rule has to see all three: the
+# file IS JavaScript, the file HOSTS it in an inline <script>, or the file
+# EMITS it as a string. Only the first was ever covered.
 #
-# So rules for browser sinks apply to the languages that EMIT those APIs as
-# well as the ones that run them. The cost is a false positive on a Python
-# file that only mentions `.innerHTML` in prose; the benefit is seeing the
-# sink where this codebase actually puts it. That trade is worth taking for a
-# DOM write and not for every JS idiom, so this set is used deliberately per
-# rule rather than applied to the whole JS group.
-EMBEDS_JS = JS | PY
+# The third is where this project's own DOM-XSS sink lived. The collector
+# renders its dashboard from a Python string, so a rule scoped to .js could
+# not see the sink -- and the same bytes, saved with a .js suffix, were
+# flagged by the rule that already existed. The second was unreachable for a
+# plainer reason: .html was not a file this scanner would open.
+#
+# The cost is a false positive on a file that only mentions `.innerHTML` in
+# prose; the benefit is seeing the sink where it actually is. That trade is
+# worth taking for a DOM write and not for every JS idiom, so this set is
+# applied deliberately per rule rather than to the whole JS group.
+CARRIES_JS = JS | PY | MARKUP
 
 
 # --- shared fragments for the CI and container rules ----------------------
@@ -235,14 +244,14 @@ RULES: list[Rule] = [
         _rx(r"(?<![\w.])(?:eval|exec)\s*\("),
         "Remove it. If you need dynamic dispatch, use an explicit allow-list "
         "mapping of names to callables.",
-        extensions=PY | JS,
+        extensions=CARRIES_JS,
     ),
     Rule(
         "CODE-NEW-FUNCTION", "MEDIUM", "CWE-95",
         "new Function() compiles a string as code",
         _rx(r"\bnew\s+Function\s*\("),
         "Replace with a static function or an allow-listed lookup table.",
-        extensions=JS,
+        extensions=CARRIES_JS,
     ),
 
     # ---------------- unsafe deserialisation (CWE-502) --------------------
@@ -343,7 +352,7 @@ RULES: list[Rule] = [
         "Build the node and set textContent, which cannot execute. Sanitising "
         "with DOMPurify is second best. A Content-Security-Policy belongs here "
         "too, but as the thing that catches the next one -- not as the fix.",
-        extensions=EMBEDS_JS,
+        extensions=CARRIES_JS,
     ),
     Rule(
         "XSS-DANGEROUS-HTML", "MEDIUM", "CWE-79",
@@ -505,6 +514,14 @@ FILE_RULES: list[FileRule] = [
         "Serves HTML and sets no Content-Security-Policy",
         # A Content-Type context is required, so a client sending
         # `Accept: text/html` is not mistaken for a server producing it.
+        # The same-line requirement has a consequence for markup worth
+        # stating plainly: an HTML document only triggers this if it declares
+        # its own content type, which modern pages do not. So a page served
+        # with no policy at all can still be quiet here. Triggering on
+        # `<!doctype html>` instead would flag every fragment, partial and
+        # email template in a repository -- and an email cannot carry a CSP at
+        # all -- which is the kind of rule that gets switched off within a day
+        # and then protects nothing.
         _rx(r"(?i)(?:content[_-]?type|send_?header)[^\n]*text/html"),
         _rx(r"(?i)Content-Security-Policy"),
         "Send a Content-Security-Policy with the HTML. Start from "

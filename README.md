@@ -1137,8 +1137,29 @@ matched the collector's sink exactly. What made it blind was `extensions=JS`:
 the only JavaScript ColdLight ships lives inside a Python string, because the
 collector renders its own dashboard. The same bytes, saved with a `.js`
 suffix, were flagged by that rule — which is what makes it a scoping bug
-rather than a missing rule. Sink rules for browser APIs now apply to the
-languages that *emit* them as well as the ones that run them.
+rather than a missing rule.
+
+**Script reaches a DOM sink three ways**, and only the first was covered: the
+file **is** JavaScript, the file **hosts** it in an inline `<script>`, or the
+file **emits** it as a string. `CARRIES_JS` is the set that says so, and
+`XSS-INNERHTML`, `CODE-EVAL`, `CODE-NEW-FUNCTION` and
+`AI-OUTPUT-TO-INNERHTML` use it. The second case needed more than a scope
+change: `.html` was not an extension this scanner would open at all, so no
+rule could reach a web page however it was scoped. On a page with a bad
+policy in a `<meta>` tag and three sinks in one `<script>`, the scan reports
+four findings where it used to report none.
+
+That set is applied per rule, not to a whole language group. `CMD-NODE-EXEC`
+stays `.js`-only because `child_process.exec` is a Node API that means
+nothing in a browser page or a Python string, and `XSS-DANGEROUS-HTML` stays
+JSX-only for the same kind of reason.
+
+`WEB-NO-CSP` has a limit on markup worth knowing: the same-line Content-Type
+requirement that keeps it off prose also means a modern page, which declares
+a charset and nothing else, is quiet even with no policy. Triggering on
+`<!doctype html>` would flag every fragment, partial and email template in a
+repository — and an email cannot carry a CSP — so the rule would be switched
+off within a day and protect nothing.
 
 **The last two are absences, and a line cannot show an absence.** A header
 that is not sent and a guard that is not applied have no line to point at, so
