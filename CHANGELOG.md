@@ -124,6 +124,51 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **The scanner learnt the three bug classes the collector audit turned up**,
+  so a reintroduction fails the build instead of waiting for somebody to read
+  the file again. `WEB-CSP-UNSAFE-INLINE` on a directive granting
+  `'unsafe-inline'` or `'unsafe-eval'`; `WEB-NO-CSP` on a file that serves
+  `text/html` and sets no policy anywhere in it; `DATA-CSV-FORMULA` on a CSV
+  writer with no sign of formula-lead neutralisation.
+
+  Two of those are **absences, and a line-based engine cannot see an
+  absence** — a header that is not sent has no line to point at. So there is
+  now a `FileRule`: a `trigger` paired with the `absolves` that excuses it,
+  reported only when the first appears and the second does not, anywhere in
+  the same file. Both halves are judged over the same filtered lines a line
+  rule sees, which settles the thing that matters — **a comment claiming the
+  bug is handled does not absolve the file.** Otherwise the cheapest way to
+  clear the finding would be to write a line saying it was fixed and change
+  nothing, which is the shape of the problem this whole audit was about.
+
+  Their failure mode is the reverse of a line rule's: the mitigation may
+  genuinely live in another module, where this check cannot see it. So both
+  are MEDIUM, both titles say the control is not *in sight* rather than that
+  the bug is present, and `# nosec` on the trigger line is documented as the
+  way out — and tested, because a remediation that names an escape hatch has
+  to have one.
+
+  `WEB-CSP-UNSAFE-INLINE` requires the directive name on the same line as the
+  keyword, and that is what keeps it off prose: `coldlight_collector` carries
+  three lines explaining why it does *not* use `'unsafe-inline'`, and firing
+  on them would repeat the mistake the CodeQL work had just finished removing
+  — a string occurring somewhere in the text is not the same as it occurring
+  in the role that matters. The blind spot bought with that is a policy
+  concatenated across source lines, directive on one and keyword on the next.
+
+  Two catalogue entries behind them, CWE-693 and CWE-1236, because a rule
+  citing a CWE the catalogue has never heard of still produces findings — with
+  no description and no mitigations behind them. A probe removes each entry
+  and the rule-table test fails, so extending that invariant to the file
+  rules is load-bearing rather than decorative.
+
+  My first version of the CSP rule missed the commonest broken policy there
+  is. `[^;'"\n]*` excluded quotes, so the match could not get past an earlier
+  keyword and `script-src 'self' 'unsafe-inline'` went unreported — and every
+  real directive has other tokens before the unsafe one, so the rule as
+  written would have fired on almost nothing. The bound actually wanted is
+  the directive, which ends at a semicolon. Caught by one of my own tests,
+  not by reading it back.
 - **Seven purple-team analyses over the recorded outcomes.** Closing the
   detection loop made outcomes readable; this is what reading them is for.
   Every figure carries the denominator it was computed over, and one that
@@ -427,6 +472,30 @@ All notable changes to ColdLight. Format loosely follows
   row.
 
 ### Fixed
+- **`XSS-INNERHTML` existed, was correct, and could not see the only DOM sink
+  this project ships.** The scope was `extensions=JS` — and ColdLight's
+  JavaScript lives inside a Python string, because the collector renders its
+  own dashboard. That is why the stored XSS in that dashboard survived a
+  clean `scan code`. Proven rather than argued: the pre-fix file scanned as
+  `.py` produced zero findings, and the same bytes saved with a `.js` suffix
+  produced `XSS-INNERHTML`. A scoping bug, not a missing rule.
+
+  Sink rules for browser APIs now apply to the languages that *emit* those
+  APIs as well as the ones that run them — in `coldlight_aisec` too, where
+  `AI-OUTPUT-TO-INNERHTML` had the identical pattern and the identical scope.
+  Leaving one of the two innerHTML rules blind to Python would have been
+  worse than either consistent state.
+
+  Two existing tests asserted the old behaviour, and how they changed is the
+  point. Both were demonstrating language scoping — a real feature, worth a
+  test — using the one rule where the scoping was wrong. So the scoping proof
+  is kept and moved onto `CODE-NEW-FUNCTION`, where `new Function(src)` in a
+  `.py` file genuinely compiles nothing, and the innerHTML assertions are
+  inverted with the reason written into them.
+
+  Two smaller things fixed while widening it: `\s*=` also matched `==`, so
+  reading the property was reported as writing to it, and
+  `insertAdjacentHTML` is the same sink and was not covered.
 - `Finding.labelled_references` carried a trailing catch-all loop that could
   never run: the main loop already defaults an unclassified URL to `other`,
   which is itself one of the kinds it iterates. Found by a mutation probe that

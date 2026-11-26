@@ -1079,9 +1079,11 @@ python coldlight.py scan code . --exclude "tests/*"     # skip paths (repeatable
 Pattern rules mapped to CWE: hardcoded credentials and cloud keys (CWE-798),
 command injection sinks (CWE-78), `eval`/`exec` (CWE-95), unsafe deserialisation
 (CWE-502), SQL string interpolation (CWE-89), disabled TLS verification
-(CWE-295), weak hashing/RNG (CWE-327/338), XSS sinks (CWE-79), debug or
-wildcard-host exposure (CWE-489/16), CI secret handling (CWE-532) and container
-privilege (CWE-250/668). Each finding carries a remediation line.
+(CWE-295), weak hashing/RNG (CWE-327/338), XSS sinks (CWE-79), a missing or
+self-defeating Content-Security-Policy (CWE-693), CSV formula injection
+(CWE-1236), debug or wildcard-host exposure (CWE-489/16), CI secret handling
+(CWE-532) and container privilege (CWE-250/668). Each finding carries a
+remediation line.
 
 #### What a pipeline and a manifest declare
 
@@ -1116,6 +1118,54 @@ file a reviewer edits.
 
 **Discovered secrets are redacted in the report** (`password = "***REDACTED***"`),
 so the output can be shared without leaking the credential it just found.
+
+#### Rules derived from this project's own bugs
+
+Three classes came out of hardening the collector, and the scanner could see
+none of them at the time. Four rules now, pointed at the modules they came
+from:
+
+| rule | fires on |
+| --- | --- |
+| `XSS-INNERHTML` | markup assembled into `innerHTML`, `outerHTML` or `insertAdjacentHTML` — including from Python |
+| `WEB-CSP-UNSAFE-INLINE` | a CSP directive granting `'unsafe-inline'` or `'unsafe-eval'` |
+| `WEB-NO-CSP` | a file that serves `text/html` and sets no `Content-Security-Policy` anywhere in it |
+| `DATA-CSV-FORMULA` | a CSV writer with no sign of formula-lead neutralisation in the file |
+
+**`XSS-INNERHTML` already existed, and it was already right.** Its pattern
+matched the collector's sink exactly. What made it blind was `extensions=JS`:
+the only JavaScript ColdLight ships lives inside a Python string, because the
+collector renders its own dashboard. The same bytes, saved with a `.js`
+suffix, were flagged by that rule — which is what makes it a scoping bug
+rather than a missing rule. Sink rules for browser APIs now apply to the
+languages that *emit* them as well as the ones that run them.
+
+**The last two are absences, and a line cannot show an absence.** A header
+that is not sent and a guard that is not applied have no line to point at, so
+these are `FileRule`s: a `trigger` paired with an `absolves`, reported only
+when the first appears and the second does not, anywhere in the same file.
+Both halves are judged over the same filtered lines a line rule sees, which
+settles the question that matters — **a comment claiming the bug is handled
+does not absolve the file.** Otherwise the cheapest way to clear the finding
+would be to write a line saying it was fixed.
+
+Their failure mode is the reverse of the line rules': the mitigation may
+genuinely live in another module, where this check cannot see it. So both are
+MEDIUM, their titles say the control is not *in sight* rather than that the
+bug is present, and `# nosec` on the trigger line is the documented way out.
+
+`WEB-CSP-UNSAFE-INLINE` needs the directive name on the same line as the
+keyword, which is what keeps it off prose — `coldlight_collector` carries
+three lines explaining why it does *not* use `'unsafe-inline'`. The cost is a
+policy concatenated across source lines, which it will not match.
+
+And they watch the two modules they came from: `coldlight_collector.py` is
+asserted clean of `XSS-INNERHTML`, `WEB-NO-CSP` and `WEB-CSP-UNSAFE-INLINE`,
+`coldlight_report.py` of `DATA-CSV-FORMULA`. Probes reintroduce each defect
+to prove those assertions are load-bearing and not merely absent. A
+reintroduction now fails the build instead of waiting for somebody to read
+the file by hand — which is how all four were found the first time.
+
 
 Suppress a reviewed false positive with a trailing `# nosec` or
 `# coldlight:ignore` **on the flagged line**, and leave a comment saying why — see

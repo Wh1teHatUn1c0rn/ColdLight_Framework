@@ -191,9 +191,17 @@ def test_model_output_into_innerhtml(tmp_path):
     assert "AI-OUTPUT-TO-INNERHTML" in _ids(findings)
 
 
-def test_innerhtml_rule_does_not_apply_to_python(tmp_path):
-    findings = _scan(tmp_path, "a.py", "el.innerHTML = completion\n")
-    assert "AI-OUTPUT-TO-INNERHTML" not in _ids(findings)
+def test_model_output_into_innerhtml_from_python(tmp_path):
+    """The inverse of what this test asserted before, for the same reason the
+    codescan rule changed: a Python service that templates its own page emits
+    the DOM write as a string, so scoping this sink to .js hid it. That is the
+    scoping bug that let a stored XSS through coldlight_collector's dashboard.
+
+    No JS-only rule is left in this module, so there is no scoping here to
+    demonstrate any more; test_codescan covers that on a rule where scoping is
+    the right answer."""
+    findings = _scan(tmp_path, "a.py", 'JS = "el.innerHTML = completion"\n')
+    assert "AI-OUTPUT-TO-INNERHTML" in _ids(findings)
 
 
 # ---------------------------------------------------------------------------

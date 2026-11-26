@@ -112,6 +112,16 @@ CATALOG: dict[str, Weakness] = {w.cwe: w for w in (
        "Never pass user input as a template; pass it as a bound variable.",
        "Use a sandboxed or logic-less template engine for untrusted content."),
 
+    _w("CWE-1236", "Improper Neutralization of Formula Elements in a CSV "
+                   "File (CSV Injection)",
+       "A field written to CSV begins with a character a spreadsheet reads as "
+       "a formula, so opening the export executes the attacker's expression "
+       "with the reader's permissions -- in a file nobody treats as code.",
+       "Prefix a value starting with = + - @ tab or CR with an apostrophe.",
+       "Never strip the character instead: an export that silently altered "
+       "what was recorded is a worse bug than the injection.",
+       "Remember the reader is usually a third party opening an attachment."),
+
     # ---- deserialisation and parsing -------------------------------------
     _w("CWE-502", "Deserialization of Untrusted Data",
        "Serialised data from an untrusted source is reconstituted into "
@@ -302,6 +312,14 @@ CATALOG: dict[str, Weakness] = {w.cwe: w for w in (
        "Validate sizes against a maximum before allocating."),
 
     # ---- configuration and exposure --------------------------------------
+    _w("CWE-693", "Protection Mechanism Failure",
+       "A control that should block an attack is absent, or is configured so "
+       "permissively that it admits the thing it exists to stop. The second "
+       "is the more dangerous, because an audit sees a control and stops.",
+       "Send the header rather than assuming a framework default sends it.",
+       "Prefer a per-response nonce to 'unsafe-inline' in a CSP: the keyword "
+       "re-permits the inline handlers an injection depends on.",
+       "Test the control by attempting the attack it is meant to prevent."),
     _w("CWE-16", "Configuration",
        "A security-relevant setting is wrong or left at an insecure default: a "
        "wildcard host or CORS origin, or an exposed administrative path.",

@@ -1,6 +1,7 @@
 """Tests for coldlight_codescan (static analysis). No network, no execution."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -216,13 +217,34 @@ def test_python_only_rule_does_not_fire_on_js(tmp_path):
     assert "DESER-PICKLE" not in _rule_ids(findings)
 
 
-def test_js_only_rule_does_not_fire_on_python(tmp_path):
-    findings = _scan(tmp_path, "thing.py", "el.innerHTML = value\n")
-    assert "XSS-INNERHTML" not in _rule_ids(findings)
+def test_a_js_only_rule_does_not_fire_on_python(tmp_path):
+    """Language scoping works -- shown on a rule where scoping is the right
+    answer. `new Function(src)` is a JavaScript constructor; the same
+    characters in a .py file compile nothing and mean nothing."""
+    findings = _scan(tmp_path, "thing.py", "handler = new Function(src)\n")
+    assert "CODE-NEW-FUNCTION" not in _rule_ids(findings)
+
+
+def test_that_same_js_only_rule_fires_on_js(tmp_path):
+    findings = _scan(tmp_path, "thing.js", "const h = new Function(src);\n")
+    assert "CODE-NEW-FUNCTION" in _rule_ids(findings)
 
 
 def test_js_rule_fires_on_js(tmp_path):
     findings = _scan(tmp_path, "thing.js", "el.innerHTML = value;\n")
+    assert "XSS-INNERHTML" in _rule_ids(findings)
+
+
+def test_a_dom_sink_is_found_in_python_too(tmp_path):
+    """This assertion used to be its own inverse, and the inversion had a
+    cost. A server that renders its own dashboard ships the script inside a
+    string, so scoping the DOM sinks to .js left the scanner blind to the only
+    JavaScript this project ships -- and a stored XSS in the collector's
+    dashboard survived a clean `scan code` because of it.
+
+    What makes it a scoping bug rather than a missing rule: the same bytes,
+    saved with a .js suffix, were flagged by this very rule."""
+    findings = _scan(tmp_path, "server.py", 'JS = "el.innerHTML = value"\n')
     assert "XSS-INNERHTML" in _rule_ids(findings)
 
 
@@ -623,7 +645,8 @@ def test_every_rule_cites_a_weakness_the_catalogue_knows():
     and container rules for exactly this reason."""
     import coldlight_cwe as cwe
 
-    unknown = sorted({r.cwe for r in cs.RULES} - cwe.known())
+    unknown = sorted({r.cwe for r in (*cs.RULES, *cs.FILE_RULES)}
+                     - cwe.known())
     assert not unknown, f"rules cite CWEs with no catalogue entry: {unknown}"
 
 
@@ -637,11 +660,216 @@ def test_every_aisec_rule_cites_a_weakness_the_catalogue_knows():
 
 
 def test_rule_ids_are_unique():
-    ids = [r.rule_id for r in cs.RULES]
+    """Across both tables. Two rules sharing an id would make a baseline
+    entry, and a suppression, ambiguous."""
+    ids = [r.rule_id for r in (*cs.RULES, *cs.FILE_RULES)]
     assert len(ids) == len(set(ids))
 
 
 def test_every_rule_carries_a_remediation():
     """A finding without a fix is a complaint."""
-    missing = [r.rule_id for r in cs.RULES if not r.remediation.strip()]
+    missing = [r.rule_id for r in (*cs.RULES, *cs.FILE_RULES)
+               if not r.remediation.strip()]
     assert not missing, missing
+
+# ---------------------------------------------------------------------------
+# The three classes the collector audit turned up (see CHANGELOG)
+# ---------------------------------------------------------------------------
+
+def test_an_equality_test_is_not_a_dom_write(tmp_path):
+    """Reading innerHTML injects nothing, so a comparison is not a sink. The
+    pattern requires a single `=` for that reason."""
+    findings = _scan(tmp_path, "a.js", "if (el.innerHTML == want) return;\n")
+    assert "XSS-INNERHTML" not in _rule_ids(findings)
+
+
+def test_insertadjacenthtml_is_the_same_sink(tmp_path):
+    findings = _scan(tmp_path, "a.js", "el.insertAdjacentHTML('beforeend', r);\n")
+    assert "XSS-INNERHTML" in _rule_ids(findings)
+
+
+@pytest.mark.parametrize("policy", [
+    "default-src 'none'; script-src 'unsafe-inline'",
+    # Other keywords come FIRST in every real policy, which is what the
+    # original pattern could not get past.
+    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self' 'unsafe-eval'",
+    "style-src 'unsafe-inline'",
+])
+def test_a_csp_that_permits_what_it_exists_to_forbid(tmp_path, policy):
+    findings = _scan(tmp_path, "srv.py", f'csp = "{policy}"\n')
+    assert "WEB-CSP-UNSAFE-INLINE" in _rule_ids(findings)
+
+
+def test_a_nonce_policy_is_not_flagged(tmp_path):
+    findings = _scan(
+        tmp_path, "srv.py",
+        """csp = "default-src 'none'; script-src 'nonce-r4nd0m'"\n""")
+    assert "WEB-CSP-UNSAFE-INLINE" not in _rule_ids(findings)
+
+
+def test_prose_about_unsafe_inline_is_not_a_policy(tmp_path):
+    """The false positive this rule was shaped around. coldlight_collector
+    carries several lines explaining why it does NOT use 'unsafe-inline', and
+    firing on them would repeat the mistake the CodeQL work had just finished
+    removing: that a string occurring somewhere in the text is not the same as
+    it occurring in the role that matters. A directive name is required on the
+    same line, so prose is not a policy.
+
+    The blind spot bought with that: a policy concatenated across source
+    lines, directive on one and keyword on the next, is not matched."""
+    text = (
+        "    The CSP is nonce-based, not 'unsafe-inline'. That is the whole\n"
+        "    point: 'unsafe-inline' permits inline event handlers, so it would\n"
+        "    have allowed the onerror= payload the policy exists to stop.\n"
+    )
+    assert "WEB-CSP-UNSAFE-INLINE" not in _rule_ids(_scan(tmp_path, "s.py", text))
+
+
+_HTML_RESPONSE = (
+    "def page(self, body):\n"
+    "    self.send_response(200)\n"
+    '    self.send_header("Content-Type", "text/html; charset=utf-8")\n'
+    "    self.end_headers()\n"
+    "    self.wfile.write(body)\n"
+)
+
+
+def test_html_served_with_no_csp(tmp_path):
+    findings = _scan(tmp_path, "srv.py", _HTML_RESPONSE)
+    assert "WEB-NO-CSP" in _rule_ids(findings)
+    hit = [f for f in findings if f.rule_id == "WEB-NO-CSP"][0]
+    assert "text/html" in hit.snippet, "report the line that serves the HTML"
+
+
+def test_a_csp_anywhere_in_the_file_absolves_it(tmp_path):
+    """Why this is a file rule and not a line rule. The header is set in a
+    helper, nowhere near the response that needs it -- which is how it is
+    actually written -- and no regex over one line can see the two together."""
+    text = _HTML_RESPONSE + (
+        "\n\ndef headers():\n"
+        """    return {"Content-Security-Policy": "default-src 'none'"}\n"""
+    )
+    assert "WEB-NO-CSP" not in _rule_ids(_scan(tmp_path, "srv.py", text))
+
+
+def test_accepting_html_is_not_serving_it(tmp_path):
+    """A Content-Type context is required, so a client asking for HTML is not
+    mistaken for a server producing it."""
+    findings = _scan(tmp_path, "client.py",
+                     'r = get(url, headers={"Accept": "text/html"})\n')
+    assert "WEB-NO-CSP" not in _rule_ids(findings)
+
+
+def test_a_server_config_that_serves_html_is_in_scope(tmp_path):
+    """The rule has no extension filter on purpose. A server told to serve
+    HTML and send no policy is the same finding whether the instruction is in
+    Python or in an nginx block, and the fix is in the file that says it."""
+    text = "location / {\n  add_header Content-Type text/html;\n}\n"
+    assert "WEB-NO-CSP" in _rule_ids(_scan(tmp_path, "nginx.conf", text))
+
+
+def test_an_api_spec_declaring_html_is_not_serving_it(tmp_path):
+    """The risk that no extension filter buys: a spec that merely DECLARES a
+    text/html response. It is not reported, and not by luck -- in YAML the
+    content type sits on its own line, so the same-line Content-Type
+    requirement that keeps this rule off prose keeps it off specs too."""
+    text = (
+        "paths:\n"
+        "  /page:\n"
+        "    get:\n"
+        "      responses:\n"
+        '        "200":\n'
+        "          content:\n"
+        "            text/html:\n"
+        "              schema: {type: string}\n"
+    )
+    assert "WEB-NO-CSP" not in _rule_ids(_scan(tmp_path, "openapi.yml", text))
+
+
+def test_nosec_on_the_trigger_line_suppresses_a_file_rule(tmp_path):
+    """Named in the remediation, so it has to work. When the header genuinely
+    comes from a wrapper this check cannot see, the way out has to be one line
+    wide -- otherwise the rule gets switched off everywhere instead."""
+    text = _HTML_RESPONSE.replace('charset=utf-8")', 'charset=utf-8")  # nosec')
+    assert "WEB-NO-CSP" not in _rule_ids(_scan(tmp_path, "srv.py", text))
+
+
+_CSV_EXPORT = (
+    "import csv\n"
+    "\n"
+    "def export(path, rows):\n"
+    '    with open(path, "w", newline="") as fh:\n'
+    "        writer = csv.DictWriter(fh, fieldnames=FIELDS)\n"
+    "        writer.writeheader()\n"
+    "        writer.writerows(rows)\n"
+)
+
+
+def test_csv_written_with_no_formula_guard(tmp_path):
+    findings = _scan(tmp_path, "report.py", _CSV_EXPORT)
+    assert "DATA-CSV-FORMULA" in _rule_ids(findings)
+    assert [f for f in findings if f.rule_id == "DATA-CSV-FORMULA"][0].cwe == (
+        "CWE-1236")
+
+
+@pytest.mark.parametrize("guard", [
+    '_LEAD = ("=", "+", "-", "@")\n',           # the characters enumerated
+    '_LEAD = "=+-@"\n',                         # the same, as a class
+    "def _csv_safe(v):\n    return v\n",        # a helper named for the job
+])
+def test_evidence_of_a_formula_guard_absolves_the_file(tmp_path, guard):
+    """Evidence, not proof -- and the difference is deliberate. A function
+    named _csv_safe that returns its argument unchanged would absolve a file
+    it should not. That is why this rule is MEDIUM and why its title says the
+    neutralisation is not *in sight* rather than that the bug is present: it
+    reports a missing control, and a human confirms."""
+    findings = _scan(tmp_path, "report.py", guard + _CSV_EXPORT)
+    assert "DATA-CSV-FORMULA" not in _rule_ids(findings)
+
+
+def test_a_lone_formula_character_is_not_evidence_of_a_guard(tmp_path):
+    """Why the absolution pattern is narrow. `"="` appears in plenty of files
+    for plenty of reasons, and treating one as a guard would excuse almost
+    every CSV writer there is. Two of them adjacent, or a class of them, is
+    the signature of somebody having enumerated the leads on purpose."""
+    text = 'def op(a):\n    return a == "="\n' + _CSV_EXPORT
+    assert "DATA-CSV-FORMULA" in _rule_ids(_scan(tmp_path, "report.py", text))
+
+
+def test_a_comment_claiming_the_bug_is_handled_does_not_absolve(tmp_path):
+    """The FileRule decision that matters most. If a comment could absolve a
+    file, the cheapest way to clear this finding would be to write a line
+    saying it was handled and change nothing -- which is the exact shape of
+    the problem this whole audit was about. Comments are stripped before
+    either half of a file rule is judged."""
+    text = '# formula leads ("=", "+") are neutralised in the caller\n' + _CSV_EXPORT
+    assert "DATA-CSV-FORMULA" in _rule_ids(_scan(tmp_path, "report.py", text))
+
+
+def test_a_commented_out_writer_does_not_trigger_a_file_rule(tmp_path):
+    findings = _scan(tmp_path, "report.py", "# writer.writerows(rows)\n")
+    assert "DATA-CSV-FORMULA" not in _rule_ids(findings)
+
+
+# ---------------------------------------------------------------------------
+# The scanner, pointed at the code it was written for
+# ---------------------------------------------------------------------------
+
+_SELF = Path(__file__).resolve().parent.parent
+
+
+@pytest.mark.parametrize("module,rule", [
+    ("coldlight_collector.py", "XSS-INNERHTML"),
+    ("coldlight_collector.py", "WEB-NO-CSP"),
+    ("coldlight_collector.py", "WEB-CSP-UNSAFE-INLINE"),
+    ("coldlight_report.py", "DATA-CSV-FORMULA"),
+])
+def test_the_scanner_is_quiet_on_the_code_it_was_derived_from(module, rule):
+    """Every one of these four was a real finding, in these two files, and
+    `scan code` reported none of them. Now each rule watches the module it
+    came from, so a reintroduction fails the build instead of waiting for
+    somebody to read the file by hand again."""
+    ids = {f.rule_id for f in cs.scan_file(_SELF / module)}
+    assert rule not in ids, f"{module} has regressed on {rule}"
+

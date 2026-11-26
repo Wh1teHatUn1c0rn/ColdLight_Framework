@@ -59,6 +59,44 @@ class Rule:
     redact: bool = False
 
 
+@dataclass
+class FileRule:
+    """A rule about what a file does NOT contain.
+
+    Some controls are only visible as an absence. A handler that serves HTML
+    and sets no Content-Security-Policy, an export that writes CSV cells and
+    neutralises no formula leads -- neither has a line you can point at. The
+    evidence is the whole file, so these rules pair the dangerous thing
+    (`trigger`) with the mitigation that excuses it (`absolves`) and report
+    only when the first appears and the second does not.
+
+    Both are judged over the same filtered lines a line rule sees, which
+    settles two things: a commented-out writerow does not trigger one, and a
+    comment CLAIMING the bug is handled does not absolve one. The finding is
+    reported at the first triggering line.
+
+    The scope is one file, and that is a real limit rather than a tidy one. A
+    mitigation applied in a helper module is a genuine fix this rule cannot
+    see, which is why both of these are MEDIUM and why their remediations say
+    so: `# nosec` on the trigger line is the honest answer when the fix lives
+    elsewhere. Reporting a file that is actually safe is the failure mode to
+    expect here, so the wording never asserts the bug is present -- only that
+    the mitigation is not in sight.
+    """
+    rule_id: str
+    severity: str
+    cwe: str
+    title: str
+    trigger: re.Pattern
+    absolves: re.Pattern
+    remediation: str
+    extensions: frozenset[str] | None = None
+    # Carried so a FileRule can sit in any list that filters Rule.redact --
+    # coldlight_history builds its scanner that way. No file rule redacts:
+    # these report a missing control, not a value worth masking.
+    redact: bool = False
+
+
 def _rx(pattern: str, flags=0) -> re.Pattern:
     return re.compile(pattern, flags)
 
@@ -68,6 +106,20 @@ SHELL = frozenset({".sh", ".bash", ".ps1"})
 JS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"})
 CONFIGISH = frozenset({".yml", ".yaml", ".json", ".ini", ".cfg", ".conf",
                        ".toml", ".env", ".properties", ".tf", ".tfvars", ".xml"})
+
+# JavaScript does not only live in .js files. A server that renders its own
+# dashboard ships the script inside a string, and a sink rule scoped to .js
+# cannot see it -- which is precisely how a DOM-XSS sink survived in this
+# project's own collector until somebody read the file by hand. The same
+# bytes, saved as .js, were flagged by the rule that already existed.
+#
+# So rules for browser sinks apply to the languages that EMIT those APIs as
+# well as the ones that run them. The cost is a false positive on a Python
+# file that only mentions `.innerHTML` in prose; the benefit is seeing the
+# sink where this codebase actually puts it. That trade is worth taking for a
+# DOM write and not for every JS idiom, so this set is used deliberately per
+# rule rather than applied to the whole JS group.
+EMBEDS_JS = JS | PY
 
 
 # --- shared fragments for the CI and container rules ----------------------
@@ -284,10 +336,14 @@ RULES: list[Rule] = [
     # ---------------- XSS / templating (CWE-79) ---------------------------
     Rule(
         "XSS-INNERHTML", "MEDIUM", "CWE-79",
-        "Assignment to innerHTML / outerHTML",
-        _rx(r"\.(?:inner|outer)HTML\s*="),
-        "Use textContent, or sanitise with DOMPurify before injecting HTML.",
-        extensions=JS,
+        "Markup assembled into innerHTML / outerHTML / insertAdjacentHTML",
+        # `=(?!=)` so an equality test is not read as a write: `if (el.innerHTML
+        # == want)` reads the property and injects nothing.
+        _rx(r"\.(?:inner|outer)HTML\s*=(?!=)|\.insertAdjacentHTML\s*\("),
+        "Build the node and set textContent, which cannot execute. Sanitising "
+        "with DOMPurify is second best. A Content-Security-Policy belongs here "
+        "too, but as the thing that catches the next one -- not as the fix.",
+        extensions=EMBEDS_JS,
     ),
     Rule(
         "XSS-DANGEROUS-HTML", "MEDIUM", "CWE-79",
@@ -302,6 +358,33 @@ RULES: list[Rule] = [
         _rx(r"\bautoescape\s*=\s*False\b"),
         "Leave autoescape on and mark only vetted values as safe.",
         extensions=PY,
+    ),
+    Rule(
+        "WEB-CSP-UNSAFE-INLINE", "MEDIUM", "CWE-693",
+        "Content-Security-Policy grants 'unsafe-inline' or 'unsafe-eval'",
+        # The directive name is required on the same line, which is what keeps
+        # this off prose. Several lines of this project's own source discuss
+        # 'unsafe-inline' in order to explain why it is not used, and a rule
+        # that fired on them would be the same mistake as asserting a hostname
+        # appears "somewhere in the text".
+        #
+        # The blind spot that buys: a policy concatenated across several source
+        # lines, with the directive on one and the keyword on the next, is not
+        # matched. A header written as one string is, which is how they are
+        # almost always written.
+        # `[^;\n]*` and not `[^;'\"\n]*`: the bound that matters is the
+        # DIRECTIVE, which ends at a semicolon. Excluding quotes as well meant
+        # the match could not get past an earlier keyword, so
+        # `script-src 'self' 'unsafe-inline'` -- the commonest broken policy
+        # there is -- went unreported. Caught by a test, not by reading it.
+        _rx(r"(?i)(?:default|script|style|worker|child|frame)-src"
+            r"[^;\n]*'unsafe-(?:inline|eval)'"),
+        "In script-src this re-permits the inline handlers the policy exists to "
+        "block: an injected onerror= runs under a CSP that reads like a control "
+        "and is not one. Serve a per-response nonce and put it on the tags you "
+        "mean to allow. In style-src it is weaker but still defeats the "
+        "directive -- and note a nonce authorises a <style> tag, never a "
+        "style= attribute, so inline styles have to leave the markup too.",
     ),
 
     # ---------------- path traversal (CWE-22) -----------------------------
@@ -415,6 +498,42 @@ RULES: list[Rule] = [
 ]
 
 
+# Rules whose evidence is a whole file rather than a line. See FileRule.
+FILE_RULES: list[FileRule] = [
+    FileRule(
+        "WEB-NO-CSP", "MEDIUM", "CWE-693",
+        "Serves HTML and sets no Content-Security-Policy",
+        # A Content-Type context is required, so a client sending
+        # `Accept: text/html` is not mistaken for a server producing it.
+        _rx(r"(?i)(?:content[_-]?type|send_?header)[^\n]*text/html"),
+        _rx(r"(?i)Content-Security-Policy"),
+        "Send a Content-Security-Policy with the HTML. Start from "
+        "`default-src 'none'` and add only what the page needs; prefer a "
+        "per-response nonce to 'unsafe-inline', which would permit the inline "
+        "handler an injection relies on. If the header is added by a wrapper "
+        "or middleware this check cannot see, mark the line # nosec.",
+    ),
+    FileRule(
+        "DATA-CSV-FORMULA", "MEDIUM", "CWE-1236",
+        "Writes CSV cells with no formula-lead neutralisation in sight",
+        _rx(r"\bcsv\s*\.\s*(?:writer|DictWriter)\s*\(|\.\s*writerows?\s*\("),
+        # Absolved by the signature of somebody having enumerated the lead
+        # characters -- a tuple of them, a class of them, or a helper named for
+        # the job. Narrow on purpose: a lone "=" elsewhere in the file is not
+        # evidence of a guard, and treating it as evidence would excuse files
+        # that do nothing.
+        _rx(r"""(?i)['"][=+\-@]['"]\s*,\s*['"][=+\-@]['"]"""
+            r"""|['"][=+\-@]{2,}['"]"""
+            r"""|csv[_-]?(?:safe|saniti[sz]|neutrali[sz])"""),
+        "A cell opening with = + - @ tab or CR is a formula to Excel, Sheets "
+        "and LibreOffice, and an exported report is the artefact that gets "
+        "mailed onward. Prefix such values with an apostrophe. Do not strip "
+        "them: an export that silently altered what was recorded would be a "
+        "worse bug than the one being fixed.",
+    ),
+]
+
+
 # Every severity in this module comes from the rule table below -- our
 # judgement, not a published rating. Declared so a report can distinguish it
 # from an NVD CVSS score. The literal is checked against
@@ -524,14 +643,19 @@ def iter_source_files(root: str | Path, exclude: list[str] | None = None):
             yield path
 
 
-def scan_file(path: Path, rules: list[Rule] | None = None) -> list[CodeFinding]:
+def scan_file(path: Path, rules: list[Rule] | None = None,
+              file_rules: list[FileRule] | None = None) -> list[CodeFinding]:
     """Apply every applicable rule to one file."""
     rules = rules if rules is not None else RULES
+    file_rules = file_rules if file_rules is not None else FILE_RULES
     ext = path.suffix.lower()
     applicable = [
         r for r in rules if r.extensions is None or ext in r.extensions
     ]
-    if not applicable:
+    applicable_file = [
+        r for r in file_rules if r.extensions is None or ext in r.extensions
+    ]
+    if not applicable and not applicable_file:
         return []
 
     try:
@@ -540,6 +664,10 @@ def scan_file(path: Path, rules: list[Rule] | None = None) -> list[CodeFinding]:
         return []
 
     findings: list[CodeFinding] = []
+    # The lines a rule is allowed to judge, kept so the file rules see exactly
+    # what the line rules saw: suppressed and comment-only lines are already
+    # gone, so a comment can neither trigger a file rule nor absolve one.
+    considered: list[tuple[int, str]] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         if len(line) > MAX_LINE_LEN or SUPPRESS_RE.search(line):
             continue
@@ -548,6 +676,7 @@ def scan_file(path: Path, rules: list[Rule] | None = None) -> list[CodeFinding]:
         if stripped.startswith(("#", "//", "*")) and "BEGIN" not in stripped:
             continue
 
+        considered.append((lineno, line))
         for rule in applicable:
             if not rule.pattern.search(line):
                 continue
@@ -563,6 +692,28 @@ def scan_file(path: Path, rules: list[Rule] | None = None) -> list[CodeFinding]:
                 snippet=snippet,
                 remediation=rule.remediation,
             ))
+
+    for rule in applicable_file:
+        if any(rule.absolves.search(line) for _, line in considered):
+            continue
+        hit = next(
+            ((no, line) for no, line in considered if rule.trigger.search(line)),
+            None,
+        )
+        if hit is None:
+            continue
+        lineno, line = hit
+        snippet = redact(line) if rule.redact else line
+        findings.append(CodeFinding(
+            rule_id=rule.rule_id,
+            severity=rule.severity,
+            cwe=rule.cwe,
+            title=rule.title,
+            file=str(path),
+            line=lineno,
+            snippet=snippet.strip()[:200],
+            remediation=rule.remediation,
+        ))
     return findings
 
 

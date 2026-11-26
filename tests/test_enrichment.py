@@ -21,7 +21,7 @@ def test_every_cwe_our_scanner_emits_has_an_entry():
     """The catalogue and the rule table must not drift apart."""
     import coldlight_codescan as cs
 
-    emitted = {rule.cwe for rule in cs.RULES if rule.cwe}
+    emitted = {rule.cwe for rule in (*cs.RULES, *cs.FILE_RULES) if rule.cwe}
     assert emitted
     missing = sorted(c for c in emitted if cwe.describe(c) is None)
     assert missing == [], f"no catalogue entry for {missing}"

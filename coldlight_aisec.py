@@ -82,6 +82,11 @@ ATLAS = {
 
 PY = frozenset({".py", ".pyw", ".ipynb"})
 JS = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
+# Browser sinks reached from code that only EMITS the script -- a server
+# templating its dashboard, a notebook cell building a widget. See the note on
+# EMBEDS_JS in coldlight_codescan: a rule scoped to .js missed a real DOM-XSS
+# sink in this project's own collector because the script lived in a string.
+EMBEDS_JS = JS | PY
 CONFIGISH = frozenset({".yml", ".yaml", ".json", ".toml", ".env", ".cfg",
                        ".ini"})
 
@@ -222,7 +227,7 @@ RULES: list[AiRule] = [
             r"message|answer|output|generated|markdown)\b"),
         "Render as text, or sanitise with DOMPurify. Model output can contain "
         "markup and script.",
-        owasp="LLM05", cwe="CWE-79", extensions=JS),
+        owasp="LLM05", cwe="CWE-79", extensions=EMBEDS_JS),
 
     # ---- LLM01 prompt injection -----------------------------------------
     AiRule(
