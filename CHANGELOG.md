@@ -6,6 +6,123 @@ All notable changes to ColdLight. Format loosely follows
 
 ## [Unreleased]
 
+### Security
+- **The collector is hardened.** Everything in the framework that parses a file
+  or makes a request was already careful: one verifying TLS context that
+  nothing can switch off, every SQL value bound, no pickle, no archive
+  extraction, no shell. The collector was the exception, and it is the only
+  component that faces a network — so this is where the work was.
+
+  Found by running the thing rather than reading it, each confirmed end to end
+  before it was fixed:
+
+  - **Stored XSS from the unauthenticated landing page into the operator's
+    dashboard.** `GET /land?c=<img src=x onerror=…>` needs no token, and the
+    label it carries became a `per_engagement` key that the dashboard
+    interpolated into `innerHTML`. The operator's token sits in
+    `sessionStorage` on that same origin, so the payload could read it and
+    post it out — and `/land` **must** be reachable by targets for the link
+    and QR vectors, so binding to loopback never protected it.
+
+    Fixed twice over, deliberately. The dashboard now builds its DOM with
+    `textContent` and coerces every number through `Number()`, which is the
+    actual fix; and every response carries a **nonce-based** CSP, which is
+    what catches the next one. The nonce is the point: `'unsafe-inline'`
+    permits inline event handlers, so a CSP carrying it would have allowed
+    exactly the `onerror=` payload it is there to stop. That meant removing
+    every `onclick=` and `style="…"` from the markup, since a nonce cannot be
+    carried by an attribute.
+  - **The ingest token could read the results.** It is baked into the payload
+    and `--stage-config` writes it onto the stick in pretty-printed JSON, so
+    it belongs to anyone who picks one up — and it also opened `/api/stats`.
+    There are now two tokens. `serve()` refuses to start if they match, and
+    generates a dashboard token (printing it once) rather than falling back to
+    the ingest one. With no dashboard token configured, `/api/stats` answers
+    **503**: "no read access configured" and "read access for the target
+    population" are different answers and must not share a code path.
+  - **CSV formula injection.** `=cmd|' /C calc'!A1` in a hostname arrived
+    unaltered in the export an operator opens in Excel. Cells that begin `=`,
+    `+`, `-`, `@`, tab or CR are now prefixed with an apostrophe —
+    **prefixed, never stripped**, because an export that quietly altered what
+    was recorded would be a worse failure than the one it fixes. Numbers pass
+    through untouched.
+  - **No security headers at all.** Now `Content-Security-Policy`,
+    `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options` and
+    `Cache-Control: no-store`, on JSON replies as well as HTML.
+  - **The rate table was never pruned.** It is a `defaultdict` keyed on a
+    network address the client influences and nothing ever removed an entry:
+    2000 distinct sources left 2000 resident, so the limiter was the cheapest
+    way to exhaust the server's memory. It is now capped and swept, keeping
+    the key being served — whose window is legitimately empty on a first
+    request, and dropping it would hand that client a fresh budget per call.
+  - **`/api/stats` was neither rate-limited nor logged**, and any token was
+    accepted. 200 consecutive wrong-token attempts returned 200 × 401 in
+    silence. The limiter now covers it, failures are counted, and `serve()`
+    rejects a token under 16 characters (`--allow-weak-token` for a lab,
+    because a refusal with no way past it gets worked around with something
+    worse).
+  - **`log_message` returned unconditionally**, so the collector kept no
+    record of anything. A framework whose whole claim is that "checked and
+    clean" must never look like "nobody looked" cannot ship a server that
+    discards the evidence it was attacked. 4xx and 5xx are now always logged,
+    `--access-log` records the rest, and a run ends with its counters, so a
+    quiet run and an attacked one no longer look alike afterwards. Logged
+    values are stripped of control characters: the log is evidence, and
+    evidence its subject can write is not evidence.
+
+    Adding that log briefly broke something, which is worth recording because
+    the trap is easy to walk into. `parse_request` reports a malformed request
+    LINE through `send_error` — from inside itself, before it has assigned
+    `path` — so a log that read `self.path` raised `AttributeError` on every
+    malformed request. The client got nothing instead of a 400, and the
+    operator got a traceback per attempt, which would have buried the very
+    lines the log was added to surface. Caught by sending garbage at the
+    socket rather than by reading the code. `command` needs no such guard —
+    `parse_request` opens by setting it to `None` "in case of error on the
+    first line" — and a probe proved that guard was never load-bearing, so it
+    was removed instead of given a test.
+  - **The retention thread swallowed every exception.** Purging could fail
+    hourly for the length of an engagement while the operator believed the
+    data was gone. A promise about deletion that can fail in silence is worse
+    than no promise; it now counts and states each failure.
+  - **Rate limiting keyed on the socket peer**, which behind the reverse proxy
+    this module's own docstring recommends is the *proxy* — one bucket for the
+    whole internet, so a single chatty target could starve collection for the
+    campaign. `--trust-forwarded-for` keys on the last hop instead. Off by
+    default, because believing the header without a proxy lets any client pick
+    its own bucket: both readings are wrong by default, so the operator states
+    which deployment this is.
+  - **No ceiling on connections.** Thread-per-connection with no limit lets a
+    client turn open sockets into server memory. Capped, and a refused
+    connection is logged — a failure an operator can act on, unlike an
+    out-of-memory kill mid-campaign.
+  - **`--token` on the command line** is readable with `ps` by every local
+    user, and the module's own example put it in shell history too.
+    `--token-file`, `--admin-token-file`, `COLDLIGHT_TOKEN` and
+    `COLDLIGHT_ADMIN_TOKEN` are new; the file wins, because it is the only one
+    of the three that does not hand the secret to another process.
+
+  One claim the old docstring made is worth naming, because it is the failure
+  this project exists to catch: "Input validation + field length clipping
+  before anything touches the DB". There was clipping and no validation — and
+  the 256-character clip is what made the XSS *fit*, not what stopped it. The
+  ledger would have marked that class PARTIAL. `_clip` now says in its
+  docstring that bounding a length is not sanitising a value.
+
+- **Eight `py/incomplete-url-substring-sanitization` findings cleared, by
+  strengthening the assertions rather than suppressing the alerts.** All eight
+  were `assert "some.host" in <haystack>`. One checked a real URL and was a
+  real weakness: `"attack.mitre.org" in ref` also passes for
+  `https://elsewhere.example/?see=attack.mitre.org`. The other seven checked
+  rendered prose, where the query cannot tell a host from a sentence — but it
+  was still pointing at something true, because `assert "example.com" in
+  report` proves only that the string occurs, not that it occurs in the role
+  the test is named for. Each now pins the value to its role: the selection
+  field a Sigma rule matches on, the subject of a verdict, the failing
+  resolver beside its error, the full URL with scheme and path. Eight
+  mutation probes break those roles and each fires its test, so the new
+  assertions are load-bearing and not merely longer.
+
 ### Added
 - **Seven purple-team analyses over the recorded outcomes.** Closing the
   detection loop made outcomes readable; this is what reading them is for.

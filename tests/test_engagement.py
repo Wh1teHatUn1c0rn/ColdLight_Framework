@@ -191,7 +191,7 @@ def test_load_mail_findings(tmp_path):
     assert summary.spoofable is True
     assert summary.protection_level == "none"
     assert len(findings) == 1
-    assert "example.com" in findings[0].title
+    assert findings[0].title.endswith("(example.com)")
     assert any("inconclusive" in n for n in notes)       # DKIM caveat
 
 
@@ -512,8 +512,7 @@ def test_summary_mentions_spoofability(tmp_path):
         mail_paths=[write(tmp_path, "m.json", mail_report())],
     )
     text = " ".join(eng.executive_summary(report))
-    assert "appears to come from" in text
-    assert "example.com" in text
+    assert "appears to come from **example.com**" in text
 
 
 def test_summary_frames_awareness_constructively(tmp_path):

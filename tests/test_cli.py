@@ -494,3 +494,39 @@ def test_outcomes_json_format_carries_the_counts(tmp_path, capsys):
     payload = json.loads(out)
     assert payload["answered"] == 1 and payload["unanswered"] == 1
     assert payload["alerted"] == 1 and payload["missed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# serve: the token is no longer argparse's to require
+# ---------------------------------------------------------------------------
+
+def test_serve_without_a_token_anywhere_refuses_rather_than_starting(
+        capsys, monkeypatch, tmp_path):
+    """`--token` stopped being `required=True` so that --token-file and
+    COLDLIGHT_TOKEN could be used instead -- which makes "no token anywhere"
+    a case the command has to answer for itself. Exit 2: could not run, as
+    distinct from ran and found a problem."""
+    monkeypatch.delenv("COLDLIGHT_TOKEN", raising=False)
+    code, out = run(["serve", "--db", str(tmp_path / "h.db")], capsys)
+    assert code == 2
+    assert "ingest token" in out
+
+
+def test_serve_reads_the_token_from_a_file(capsys, monkeypatch, tmp_path):
+    """The file path exists so the secret stays out of argv, where `ps` shows
+    it to every local user on the box."""
+    import coldlight_collector
+
+    token_file = tmp_path / "t.token"
+    token_file.write_text("a-token-long-enough-to-pass\n", encoding="utf-8")
+    seen = {}
+    monkeypatch.setattr(coldlight_collector, "serve",
+                        lambda *a, **k: seen.update(token=a[2],
+                                                    admin=k.get("admin_token")))
+    code, _out = run(["serve", "--token-file", str(token_file),
+                      "--db", str(tmp_path / "h.db")], capsys)
+    assert code == 0
+    assert seen["token"] == "a-token-long-enough-to-pass"
+    # Nothing silently reuses the ingest token for reads.
+    assert seen["admin"] is None
+

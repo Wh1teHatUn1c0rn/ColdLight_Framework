@@ -30,9 +30,15 @@ open_training_page = false
 # (zero network traffic). Use https:// in production.
 url = ""
 
-# Shared secret the collector requires on every hit. Set the SAME value when you
+# INGEST secret the collector requires on every hit. Set the SAME value when you
 # start the server:  python coldlight.py serve --token <this>
 # Generate one with:  python -c "import secrets; print(secrets.token_urlsafe(24))"
+#
+# This value is BAKED INTO THE EXE and is recoverable from any stick you drop,
+# so treat it as public once the campaign starts. It may only post hits. The
+# dashboard uses a SEPARATE secret that never leaves you -- `serve` generates
+# one, or you set it with --admin-token / --admin-token-file. `serve` refuses
+# to start if the two are the same.
 token = ""
 
 [message]

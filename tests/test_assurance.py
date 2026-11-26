@@ -239,8 +239,7 @@ def test_inconclusive_dkim_makes_email_partial(tmp_path):
     out = artifacts(tmp_path, mail=mail_payload(dkim_found=False))
     entry = entry_for(asr.build_ledger(out), "email_auth")
     assert entry.status == asr.STATUS_PARTIAL
-    assert "DKIM inconclusive" in entry.reason
-    assert "example.com" in entry.reason
+    assert "DKIM inconclusive for example.com:" in entry.reason
 
 
 def test_conclusive_dkim_is_fully_assessed(tmp_path):

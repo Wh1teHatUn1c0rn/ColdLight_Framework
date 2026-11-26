@@ -368,8 +368,8 @@ def test_one_working_resolver_keeps_mail_audit_available():
     check = rd.check_doh(resolve=resolve_only_google)
     assert check.status == rd.STATUS_DEGRADED
     assert not check.blocking
-    assert "dns.google" in check.detail
-    assert "cloudflare-dns.com" in check.detail
+    assert "dns.google answered" in check.detail
+    assert "cloudflare-dns.com: connection refused" in check.detail
 
     result = rd.DoctorResult(checks=[check])
     assert "mail audit" not in dict(result.unavailable)

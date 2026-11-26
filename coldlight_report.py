@@ -58,10 +58,42 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 
 def _clip(value, limit: int = 256) -> str:
-    """Coerce to a bounded string -- never trust record contents blindly."""
+    """Coerce to a bounded string -- never trust record contents blindly.
+
+    Bounding the LENGTH is all this does. It is not sanitisation: a 256-char
+    budget is ample for anything hostile, and every consumer of these values
+    -- the dashboard, the CSV export -- has to handle them as untrusted on its
+    own account.
+    """
     if value is None:
         return ""
     return str(value)[:limit]
+
+
+# Excel and LibreOffice read a leading one of these as the start of a formula.
+_CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value):
+    """Neutralise a spreadsheet formula in an exported cell.
+
+    These values are attacker-controlled by design, not by accident: the
+    hostname and username come from whatever the payload reported, and for
+    link and QR campaigns the engagement label arrives from an unauthenticated
+    URL. `=cmd|' /C calc'!A1` in a hostname becomes a command when the
+    operator double-clicks the export.
+
+    A leading apostrophe is the convention every spreadsheet understands: it
+    is displayed, not evaluated. The cell is PREFIXED, never truncated or
+    stripped -- an export that quietly altered what was recorded would be a
+    worse failure than the one it is fixing. Numbers pass through untouched,
+    so a negative value stays a number.
+    """
+    if not isinstance(value, str):
+        return value
+    if value.startswith(_CSV_FORMULA_LEAD):
+        return "'" + value
+    return value
 
 
 def insert_hit(conn: sqlite3.Connection, record: dict, excluded: bool = False,
@@ -187,7 +219,8 @@ def export_csv(conn: sqlite3.Connection, path: str | Path) -> int:
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=EXPORT_FIELDS)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({k: _csv_safe(v) for k, v in row.items()}
+                         for row in rows)
     return len(rows)
 
 

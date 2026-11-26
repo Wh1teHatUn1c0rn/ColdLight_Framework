@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from urllib.parse import urlsplit
+
 import coldlight_detect as rd
 from coldlight_config import CampaignConfig
 
@@ -183,8 +185,12 @@ def test_tags_include_both_tactic_and_technique():
 
 
 def test_references_point_at_attack():
+    """The HOST has to be MITRE, not merely contain it: a substring check
+    passes for https://elsewhere.example/?see=attack.mitre.org, which is the
+    shape of a reference an operator should not be sent to."""
     for rule in rd.generate_rules():
-        assert any("attack.mitre.org" in ref for ref in rule.references)
+        assert any(urlsplit(ref).hostname == "attack.mitre.org"
+                   for ref in rule.references)
 
 
 def test_removable_media_rule_excludes_the_system_drive():
@@ -309,8 +315,8 @@ def test_campaign_rules_pin_the_lure_and_collector():
     page_rule = next(r for r in rules
                      if r.filename == "campaign_landing_page_access.yml")
     yaml_text = page_rule.to_yaml()
-    assert "collector.example.com" in yaml_text
-    assert ":8000" not in yaml_text   # host only, no port
+    assert "c-host: collector.example.com" in yaml_text   # the selection field
+    assert ":8000" not in yaml_text                       # host only, no port
 
 
 def test_campaign_rules_skipped_when_values_are_absent():

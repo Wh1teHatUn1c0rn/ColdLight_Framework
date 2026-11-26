@@ -753,14 +753,47 @@ per-engagement, runs-by-day), and optionally exports a CSV for leadership.
 
 **Live — central collector + dashboard:**
 ```bash
-# generate a token, set the SAME value in campaign.toml ([collector] url + token), rebuild
-python -c "import secrets; print(secrets.token_urlsafe(24))"
-python coldlight.py serve --token <token>        # dashboard at http://127.0.0.1:8000/
+# the INGEST token: goes in campaign.toml ([collector] url + token), then rebuild
+python -c "import secrets; print(secrets.token_urlsafe(24))" > ingest.token
+python coldlight.py serve --token-file ingest.token   # http://127.0.0.1:8000/
 ```
-The collector is **token-authenticated** (ingest *and* stats), rate-limited, and
-caps body size. It binds to `127.0.0.1` by default — if you expose it, put it
-behind HTTPS / a reverse proxy. The dashboard asks for the token and shows live
-tiles, a runs-by-day chart, and a per-engagement table.
+
+**Two tokens, because they are trusted by different people.** The ingest token
+is baked into the payload, and `build --stage-config` writes it onto the stick
+in cleartext — so it belongs to anyone who picks one up. Treat it as public the
+moment a campaign starts. The dashboard token never leaves you:
+
+| | |
+|---|---|
+| `--token` / `--token-file` | **Ingest.** Authenticates `POST /awareness/hit`. Ships inside the payload. |
+| `--admin-token` / `--admin-token-file` | **Dashboard.** Authenticates `GET /api/stats`. Generated and printed once if you omit it. |
+
+`serve` refuses to start if the two match, and refuses a token under 16
+characters (`--allow-weak-token` for a lab). Prefer the `--*-file` forms or
+`COLDLIGHT_TOKEN` / `COLDLIGHT_ADMIN_TOKEN`: a token on the command line is
+readable with `ps` by every local user on the box.
+
+Rate limiting, a body-size cap, a ceiling on concurrent connections, and a
+nonce-based CSP on every response. Auth failures and every 4xx/5xx are logged
+(`--access-log` for the rest), and the run prints its counters on exit, so a
+quiet run and a probed one do not look alike afterwards.
+
+It binds to `127.0.0.1` by default. **The link and QR vectors need `/land`
+reachable by targets**, so those campaigns do expose it — terminate TLS in
+front of it, and add `--trust-forwarded-for` so rate limiting keys on the
+client rather than on your proxy (without it, every client shares one bucket
+and one chatty target can starve collection). Only pass it with a proxy you
+control: otherwise a client can pick its own bucket by inventing a header.
+
+The dashboard asks for the dashboard token and shows live tiles, a
+runs-by-day chart, and a per-engagement table. It builds its DOM with
+`textContent` throughout — `/land` accepts a record from anyone who can load a
+URL, so none of the data it renders is the operator's to trust.
+
+Labels in the landing-page URL (`?c=` and `?t=`) are restricted to
+`[A-Za-z0-9._:-]`, up to 64 characters. One that fails is recorded as
+`(invalid)` and counted, **not dropped**: the click happened, and
+under-reporting a real click is worse than losing its label.
 
 Recorded per hit: engagement id, run id, UTC timestamp, hostname, username, OS,
 and the path it ran from. Nothing more — keep it that way, and purge it when the
@@ -1953,8 +1986,12 @@ python coldlight.py validate campaign.toml  # config check
 pip install ".[dev]"
 pytest
 ```
-1548 tests covering config loading/validation, the reporting layer (dedup,
-metrics, export), the collector (auth, rate/size limits, dedup, dashboard), the
+1881 tests covering config loading/validation, the reporting layer (dedup,
+metrics, export, spreadsheet-formula neutralisation), the collector (the two
+tokens and that neither can do the other's job, landing-page label
+constraints, response headers and CSP nonces, rate-table pruning, the
+connection ceiling, auth-failure counting, retention failures being stated
+rather than swallowed), the
 payload, the signing helper, the vulnerability-intelligence layer (manifest
 parsers, NVD/OSV parsing, KEV prioritisation, CI gating, TLS trust), SBOM
 ingest (purl parsing, every ecosystem mapping, CycloneDX/SPDX/tag-value, and

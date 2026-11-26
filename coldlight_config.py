@@ -113,6 +113,15 @@ def validate(cfg: CampaignConfig) -> tuple[list[str], list[str]]:
         if not cfg.collector_token:
             warnings.append("collector_url is set but collector_token is empty — "
                             "the collector will reject unauthenticated hits")
+        else:
+            # Not a defect to fix -- a payload that beacons has to carry a
+            # credential. It is listed because the consequence is easy to
+            # miss: the token is handed to the target population by design,
+            # so it must not be the one that reads the results.
+            warnings.append(
+                "collector_token is baked into the payload and is recoverable "
+                "from any stick -- it must be the ingest token only, never "
+                "`serve --admin-token`")
 
     return errors, warnings
 

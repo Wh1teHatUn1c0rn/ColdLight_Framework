@@ -967,7 +967,8 @@ def test_format_finding_surfaces_kev_and_exploit_reference():
     assert "2021-12-24" in text
     assert "ransomware" in text
     assert "fixed in 2.15.0" in text
-    assert "exploit-db.com" in text
+    assert ("public exploit referenced: "
+            "https://www.exploit-db.com/exploits/50592") in text
 
 
 def test_json_report_shape():

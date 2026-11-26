@@ -51,6 +51,20 @@ def test_validate_ok_with_warnings():
     assert any("token" in w for w in warnings)
 
 
+def test_a_baked_token_is_called_out_as_public():
+    """The token ships inside the exe and, with --stage-config, on the stick
+    in cleartext -- so it is handed to the target population by design. Not a
+    defect to fix (a beaconing payload has to carry a credential) but the
+    consequence is easy to miss, which is why validate() says it."""
+    cfg = CampaignConfig(engagement_id="E", authorization_reference="A",
+                         sponsor="S", lure_filename="a.exe",
+                         collector_url="https://h", collector_token="s3cret")
+    errors, warnings = rc.validate(cfg)
+    assert errors == []
+    assert any("recoverable from any stick" in w for w in warnings)
+    assert any("never `serve --admin-token`" in w for w in warnings)
+
+
 def test_validate_bad_collector_url():
     cfg = CampaignConfig(engagement_id="E", authorization_reference="A", collector_url="ftp://h")
     errors, _ = rc.validate(cfg)

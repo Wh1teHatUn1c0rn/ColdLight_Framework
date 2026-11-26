@@ -764,7 +764,7 @@ def test_text_report_contains_the_essentials():
     result = audit(zone_for(spf="v=spf1 include:a.com ~all",
                             dmarc="v=DMARC1; p=none"))
     report = rm.text_report(result, verbose=True)
-    assert "example.com" in report
+    assert "posture: example.com" in report
     assert "SPF" in report and "DMARC" in report
     assert "DNS lookups" in report
     assert "SPOOFABLE" in report

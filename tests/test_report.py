@@ -1,4 +1,7 @@
+import csv
 import json
+
+import pytest
 
 import coldlight_report as rr
 
@@ -150,3 +153,54 @@ def test_a_vector_in_the_record_is_not_trusted(tmp_path):
     conn = _conn()
     rr.ingest_jsonl(conn, log, vector="link")
     assert [h["vector"] for h in rr.all_hits(conn)] == ["link"]
+
+
+# ---------------------------------------------------------------------------
+# A cell the operator opens must not be a program
+# ---------------------------------------------------------------------------
+
+FORMULA = "=cmd|' /C calc'!A1"
+
+
+def test_a_formula_in_a_cell_is_neutralised(tmp_path):
+    """The hostname comes from whatever the payload reported, and for link
+    campaigns the engagement label comes from an unauthenticated URL."""
+    conn = rr.connect(tmp_path / "f.db")
+    rr.insert_hit(conn, {"run_id": "f1", "hostname": FORMULA,
+                         "engagement_id": "=1+1", "username": "u",
+                         "os": "w", "ran_from": "E:"})
+    out = tmp_path / "f.csv"
+    rr.export_csv(conn, out)
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert rows[0]["hostname"].startswith("'=")
+    assert rows[0]["engagement_id"].startswith("'=")
+
+
+def test_a_neutralised_cell_still_says_what_was_recorded(tmp_path):
+    """Prefixed, never truncated: an export that quietly altered the record
+    would be a worse failure than the one this fixes."""
+    conn = rr.connect(tmp_path / "f.db")
+    rr.insert_hit(conn, {"run_id": "f2", "hostname": FORMULA, "username": "u",
+                         "engagement_id": "E", "os": "w", "ran_from": "E:"})
+    out = tmp_path / "f.csv"
+    rr.export_csv(conn, out)
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert rows[0]["hostname"] == "'" + FORMULA
+
+
+@pytest.mark.parametrize("lead", ["=", "+", "-", "@"])
+def test_every_formula_lead_character_is_covered(lead):
+    assert rr._csv_safe(lead + "SUM(A1)") == "'" + lead + "SUM(A1)"
+
+
+def test_an_ordinary_value_is_not_prefixed():
+    assert rr._csv_safe("WS-01") == "WS-01"
+    assert rr._csv_safe("") == ""
+
+
+def test_a_number_is_left_alone(tmp_path):
+    """The excluded flag is an integer. Prefixing it would turn a column of
+    numbers into a column of text, and a negative number into a formula
+    escape it never needed."""
+    assert rr._csv_safe(0) == 0
+    assert rr._csv_safe(-1) == -1

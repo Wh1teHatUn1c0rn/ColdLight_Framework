@@ -269,6 +269,16 @@ def cmd_build(args: argparse.Namespace) -> int:
     if args.stage_config:
         print(f"  {EXTERNAL_CONFIG_NAME} staged on USB (editable override; "
               f"breaks the lure's cover -- remove for real drops).")
+    if cfg.collector_token:
+        print("\n  The ingest token is in the exe"
+              + (f" AND in {EXTERNAL_CONFIG_NAME} on the stick, in cleartext."
+                 if args.stage_config else ", recoverable from it."))
+        print("  Every stick you drop hands it to whoever picks that stick up,")
+        print("  so treat it as public from the moment the campaign starts:")
+        print("    - it may only reach POST /awareness/hit, never the results;")
+        print("    - give `serve` a separate --admin-token for the dashboard")
+        print("      (it generates one if you do not);")
+        print("    - rotate it when the campaign closes.")
     return 0
 
 
@@ -300,8 +310,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     import coldlight_safelist
 
     patterns = coldlight_safelist.load_patterns(args.safelist) if args.safelist else []
-    coldlight_collector.serve(args.host, args.port, args.token, args.db,
-                           safelist=patterns, retention_days=args.retention_days)
+    token = coldlight_collector.resolve_token(args)
+    if not token:
+        print("serve needs an ingest token: --token, --token-file, or "
+              "COLDLIGHT_TOKEN.")
+        return 2
+    coldlight_collector.serve(
+        args.host, args.port, token, args.db,
+        safelist=patterns, retention_days=args.retention_days,
+        admin_token=coldlight_collector.resolve_admin_token(args),
+        trust_forwarded_for=args.trust_forwarded_for,
+        access_log=args.access_log,
+        allow_weak_token=args.allow_weak_token)
     return 0
 
 
@@ -1759,7 +1779,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="run the collection server + dashboard")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
-    p_serve.add_argument("--token", required=True, help="shared ingest/stats token")
+    # Defined by the collector itself rather than copied here. These options
+    # decide who can read an engagement's results, so two descriptions of
+    # them is one description too many.
+    import coldlight_collector as _collector
+    _collector.add_token_arguments(p_serve)
     p_serve.add_argument("--db", default="hits.db", help="SQLite path (default hits.db)")
     p_serve.add_argument("--safelist", help="file of opt-out patterns (one per line)")
     p_serve.add_argument("--retention-days", type=int, default=None,
