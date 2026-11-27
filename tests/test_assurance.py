@@ -734,21 +734,34 @@ def test_an_unchanged_ledger_shows_no_movement():
 
 @pytest.mark.parametrize("worse,better", [
     (asr.STATUS_FAILED, asr.STATUS_NOT_ASSESSED),
+    (asr.STATUS_FAILED, asr.STATUS_ELSEWHERE),
     (asr.STATUS_FAILED, asr.STATUS_PARTIAL),
     (asr.STATUS_FAILED, asr.STATUS_ASSESSED),
+    (asr.STATUS_NOT_ASSESSED, asr.STATUS_ELSEWHERE),
     (asr.STATUS_NOT_ASSESSED, asr.STATUS_PARTIAL),
     (asr.STATUS_NOT_ASSESSED, asr.STATUS_ASSESSED),
+    # ELSEWHERE below PARTIAL, and the reason is the whole design of the
+    # evidence feature: what this tool examined partially is a result it
+    # produced and can produce again, while an ELSEWHERE row is an assertion
+    # from a file -- ColdLight has not seen that report, cannot confirm it
+    # exists, and cannot check it says what the evidence file claims. More
+    # assurance than nobody looking; less than looking ourselves.
+    (asr.STATUS_ELSEWHERE, asr.STATUS_PARTIAL),
+    (asr.STATUS_ELSEWHERE, asr.STATUS_ASSESSED),
     (asr.STATUS_PARTIAL, asr.STATUS_ASSESSED),
 ])
 def test_every_ordered_pair_of_statuses_moves_the_way_its_name_implies(
         worse, better):
     """_STATUS_RANK sat in this module unread from the day it was written
     until the comparison needed it. Asserted over every ordered pair rather
-    than by its values, so the ordering is pinned by meaning: a fifth status
-    added without a rank raises KeyError here instead of on a real ledger."""
+    than by its values, so the ordering is pinned by meaning: a status added
+    without a rank raises KeyError here instead of on a real ledger.
+
+    It did exactly that when ELSEWHERE was added, which is why the pairs
+    above are a declaration and not a transcription of the numbers."""
     assert set(asr._STATUS_RANK) == {
-        asr.STATUS_ASSESSED, asr.STATUS_PARTIAL, asr.STATUS_NOT_ASSESSED,
-        asr.STATUS_FAILED}
+        asr.STATUS_ASSESSED, asr.STATUS_PARTIAL, asr.STATUS_ELSEWHERE,
+        asr.STATUS_NOT_ASSESSED, asr.STATUS_FAILED}
     assert moved(ledger_of(worse), earlier(better)) == asr.CHANGE_DEGRADED
     assert moved(ledger_of(better), earlier(worse)) == asr.CHANGE_IMPROVED
 
@@ -1183,3 +1196,529 @@ def test_a_detection_row_can_now_reach_every_status(tmp_path):
     }
     assert seen == {asr.STATUS_NOT_ASSESSED, asr.STATUS_PARTIAL,
                     asr.STATUS_ASSESSED}
+
+
+# ---------------------------------------------------------------------------
+# Web surface posture
+#
+# The command produced findings the deliverable understood long before this
+# row existed, so `assess` could audit nothing and the ledger had no way to
+# say so. These assert the row distinguishes the four states the reader
+# cares about, and that "could not tell" is never one of the clean ones.
+# ---------------------------------------------------------------------------
+
+def web_payload(url="https://example.com", findings=2,
+                inconclusive_software=False, subdomain_note=""):
+    return {
+        "url": url,
+        "findings": [{"check": f"W{i}"} for i in range(findings)],
+        "software": ([{"header": "Server",
+                       "inconclusive": "no version is disclosed"}]
+                     if inconclusive_software else []),
+        "subdomain_note": subdomain_note,
+    }
+
+
+def test_a_web_audit_is_assessed_and_carries_its_findings(tmp_path):
+    out = artifacts(tmp_path, web=web_payload(findings=4))
+    entry = entry_for(asr.build_ledger(out), "web_surface")
+    assert entry.status == asr.STATUS_ASSESSED
+    assert entry.findings == 4
+    assert entry.checked == 1 and entry.total == 1
+    assert entry.reason == ""
+
+
+def test_undisclosed_software_version_makes_the_row_partial(tmp_path):
+    """A server that discloses no version cannot be cross-referenced. Saying
+    nothing would read as 'no known vulnerabilities'."""
+    out = artifacts(tmp_path, web=web_payload(inconclusive_software=True))
+    entry = entry_for(asr.build_ledger(out), "web_surface")
+    assert entry.status == asr.STATUS_PARTIAL
+    assert "no version disclosed" in entry.reason
+    assert "cross-referenced" in entry.reason
+
+
+def test_a_failed_ct_lookup_makes_the_row_partial(tmp_path):
+    """The set of exposed hostnames is then unknown rather than small. This is
+    a separate branch from the software one: a row that read only `software`
+    would call this fully assessed."""
+    out = artifacts(tmp_path, web=web_payload(
+        subdomain_note="the Certificate Transparency lookup failed"))
+    entry = entry_for(asr.build_ledger(out), "web_surface")
+    assert entry.status == asr.STATUS_PARTIAL
+    assert "Certificate Transparency" in entry.reason
+    assert "unknown" in entry.reason
+
+
+def test_no_web_audit_is_not_assessed_rather_than_clean(tmp_path):
+    out = artifacts(tmp_path, code=code_payload())
+    entry = entry_for(asr.build_ledger(out), "web_surface")
+    assert entry.status == asr.STATUS_NOT_ASSESSED
+    assert entry.reason == "no URL was audited"
+    assert entry.findings == 0
+
+
+def test_a_crashed_web_stage_is_failed_not_unrun(tmp_path):
+    """Two very different sentences for the reader: nobody looked, and we
+    looked and it broke. Without the manifest branch both read the same."""
+    out = artifacts(tmp_path, code=code_payload())
+    manifest = {"stages": [{"name": "web surface", "status": "failed",
+                            "error": "WebAuditError: not a url"}]}
+    entry = entry_for(asr.build_ledger(out, manifest=manifest), "web_surface")
+    assert entry.status == asr.STATUS_FAILED
+    assert "not a url" in entry.reason
+
+
+def test_several_audited_urls_are_counted_separately(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    for index, host in enumerate(("a.example.com", "b.example.com"), start=1):
+        (out / f"web-{index}.json").write_text(
+            json.dumps(web_payload(url=f"https://{host}", findings=1)),
+            encoding="utf-8")
+    entry = entry_for(asr.build_ledger(out), "web_surface")
+    assert entry.checked == 2 and entry.total == 2
+    assert entry.findings == 2
+
+
+def test_web_posture_does_not_claim_application_logic(tmp_path):
+    """The class note has to disclaim what reading headers cannot establish,
+    because `web_app` is a separate class and an external one. A reader who
+    sees a clean web row must not conclude the app was tested."""
+    note = asr.CLASS_BY_KEY["web_surface"].note
+    assert "never that the application behind it is sound" in note
+    assert "separate class" in note
+    assert asr.CLASS_BY_KEY["web_app"].tier == asr.TIER_EXTERNAL
+
+
+# ---------------------------------------------------------------------------
+# Work done outside ColdLight
+#
+# The ledger names seven classes it cannot assess, and without this they all
+# read as "nobody looked" even when the client has a network pentest. This is
+# also the only feature here that can put coverage in the ledger that no scan
+# produced, so most of what follows is about what it refuses.
+# ---------------------------------------------------------------------------
+
+import datetime  # noqa: E402
+
+EVIDENCE = """
+[[evidence]]
+class     = "network"
+assessor  = "Acme Pentest Ltd"
+reference = "ACME-2026-114"
+date      = "2026-11-10"
+status    = "assessed"
+findings  = 7
+note      = "External perimeter and internal infrastructure."
+"""
+
+TODAY = datetime.date(2026, 11, 27)
+
+
+def evidence_file(tmp_path, text=EVIDENCE, name="evidence.toml"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def load(tmp_path, text=EVIDENCE):
+    return asr.load_evidence(evidence_file(tmp_path, text), today=TODAY)
+
+
+# ---- rule 1: attributed, never absorbed -----------------------------------
+
+def test_an_external_class_with_evidence_is_elsewhere_not_assessed(tmp_path):
+    """ASSESSED would be ColdLight reporting somebody else's work as its
+    own. The reader has to be able to tell the two apart at a glance."""
+    out = artifacts(tmp_path, code=code_payload())
+    ledger = asr.build_ledger(out, evidence=load(tmp_path))
+    entry = entry_for(ledger, "network")
+    assert entry.status == asr.STATUS_ELSEWHERE
+    assert entry.status != asr.STATUS_ASSESSED
+    assert entry.evidence["assessor"] == "Acme Pentest Ltd"
+    assert entry.evidence["reference"] == "ACME-2026-114"
+
+
+def test_the_assessor_is_named_wherever_the_row_appears(tmp_path):
+    out = artifacts(tmp_path, code=code_payload())
+    ledger = asr.build_ledger(out, evidence=load(tmp_path))
+    text = asr.text_ledger(ledger)
+    markdown = asr.markdown_ledger(ledger)
+    for rendering in (text, markdown):
+        assert "Acme Pentest Ltd" in rendering
+        assert "ACME-2026-114" in rendering
+
+
+def test_the_class_list_itself_names_the_assessor(tmp_path):
+    """Asserted on the specific line, not on the whole rendering.
+
+    "Not covered by this tool" is the part somebody skims, and a bare
+    "Network and host infrastructure" sitting in it is read as a gap. With
+    the assessor's name on that line it is read as somebody else's work --
+    which is what it is. Checking the whole output passes on the detail
+    section further down and proves nothing about the line that is actually
+    seen."""
+    ledger = asr.build_ledger(artifacts(tmp_path, code=code_payload()),
+                              evidence=load(tmp_path))
+    lines = asr.text_ledger(ledger).splitlines()
+    row = next(ln for ln in lines
+               if "Network and host infrastructure" in ln)
+    assert "Acme Pentest Ltd" in row
+    assert "ELSEWHERE" in row
+
+
+def test_examined_classes_counts_only_what_this_tool_examined(tmp_path):
+    """Built by hand, because build_ledger cannot produce this state.
+
+    Rule 3 keeps a covered class on whatever its scan said, so no covered
+    class is ever ELSEWHERE and the two readings of this aggregate are
+    indistinguishable in any real ledger. The `assessed_here` call is
+    defence in depth for the day that rule changes -- and the only level at
+    which the difference is observable is the aggregate itself, so that is
+    where it is pinned. Without this, the headline could start counting
+    other people's work and nothing would say so."""
+    ledger = asr.Ledger(entries=[
+        asr.LedgerEntry("source_code", "Source code", asr.TIER_COVERED,
+                        asr.STATUS_ASSESSED, findings=2),
+        asr.LedgerEntry("dependencies", "Language dependencies",
+                        asr.TIER_COVERED, asr.STATUS_ELSEWHERE, findings=7),
+    ])
+    assert ledger.examined_classes == 1
+    assert ledger.total_findings == 2
+    assert ledger.elsewhere_findings == 7
+
+
+# ---- rule 2: it says it was not verified ---------------------------------
+
+def test_every_rendering_says_coldlight_did_not_verify_it(tmp_path):
+    """Without this the feature is a laundromat: write four lines of TOML,
+    get a complete-looking coverage statement."""
+    out = artifacts(tmp_path, code=code_payload())
+    ledger = asr.build_ledger(out, evidence=load(tmp_path))
+    text = asr.text_ledger(ledger)
+    assert "NOT verified by ColdLight" in text
+    assert "has not seen this report" in text
+    assert "on the operator's word" in text
+
+    markdown = asr.markdown_ledger(ledger)
+    assert "not** seen these reports" in markdown.replace("*", "*")
+    assert "cannot confirm" in markdown
+
+
+def test_stale_evidence_is_reported_as_past_coverage(tmp_path):
+    """A wireless test from 2019 is not current coverage of a network that
+    has changed since. A row reading ELSEWHERE with no age beside it would
+    imply otherwise."""
+    old = EVIDENCE.replace('"2026-11-10"', '"2019-06-01"')
+    attribution = load(tmp_path, old)["network"]
+    assert attribution["stale"] is True
+    reason = asr.evidence_reason(attribution)
+    assert "days old" in reason
+    assert "past coverage rather than current" in reason
+
+
+def test_recent_evidence_is_not_called_stale(tmp_path):
+    attribution = load(tmp_path)["network"]
+    assert attribution["stale"] is False
+    assert "past coverage" not in asr.evidence_reason(attribution)
+
+
+# ---- rule 3: it cannot overwrite a class we scan -------------------------
+
+def test_evidence_does_not_turn_a_failed_scan_into_a_covered_one(tmp_path):
+    """The rule this module exists for, applied to its own newest feature.
+    If evidence could set the status, the first use of it would be to paper
+    over a broken stage."""
+    out = artifacts(tmp_path, code=code_payload())
+    manifest = {"stages": [{"name": "dependencies", "status": "failed",
+                            "error": "OSV unreachable"}]}
+    claim = EVIDENCE.replace('"network"', '"dependencies"')
+    ledger = asr.build_ledger(out, manifest=manifest,
+                              evidence=load(tmp_path, claim))
+    entry = entry_for(ledger, "dependencies")
+    assert entry.status == asr.STATUS_FAILED
+    # Recorded beside the verdict, not instead of it.
+    assert "OSV unreachable" in entry.reason
+    assert "Also assessed outside ColdLight" in entry.reason
+    assert entry.evidence["assessor"] == "Acme Pentest Ltd"
+
+
+def test_evidence_does_not_turn_an_unrun_scan_into_a_covered_one(tmp_path):
+    out = artifacts(tmp_path, code=code_payload())
+    claim = EVIDENCE.replace('"network"', '"sbom"')
+    ledger = asr.build_ledger(out, evidence=load(tmp_path, claim))
+    assert entry_for(ledger, "sbom").status == asr.STATUS_NOT_ASSESSED
+
+
+# ---- rule 4: their findings stay out of our count ------------------------
+
+def test_external_findings_are_reported_separately(tmp_path):
+    """"Findings: N" is printed under "reflects ONLY the classes marked
+    ASSESSED or PARTIAL". Adding somebody else's seven would make that
+    sentence false without changing a word of it."""
+    out = artifacts(tmp_path, code=code_payload(findings=2))
+    ledger = asr.build_ledger(out, evidence=load(tmp_path))
+    assert ledger.total_findings == 2
+    assert ledger.elsewhere_findings == 7
+    text = asr.text_ledger(ledger)
+    assert "Findings: 2" in text
+    assert "A further 7 finding(s) were reported by other assessors" in text
+    assert "NOT in the count above" in text
+
+
+def test_the_headline_separates_ours_from_theirs(tmp_path):
+    out = artifacts(tmp_path, code=code_payload())
+    ledger = asr.build_ledger(out, evidence=load(tmp_path))
+    text = asr.text_ledger(ledger)
+    assert "1 of which were assessed elsewhere" in text
+    assert "on the operator's word" in text
+
+
+def test_an_elsewhere_class_counts_as_examined_for_completeness(tmp_path):
+    """--require-complete asks whether a class went unexamined in the
+    ENGAGEMENT. A network pentest somebody else ran is an answer to that --
+    while `examined_classes`, which scopes every number printed, is not
+    moved by it."""
+    out = artifacts(tmp_path, code=code_payload())
+    before = asr.build_ledger(out)
+    after = asr.build_ledger(out, evidence=load(tmp_path))
+    assert entry_for(before, "network").examined is False
+    assert entry_for(after, "network").examined is True
+    assert entry_for(after, "network").assessed_here is False
+    assert after.examined_classes == before.examined_classes
+
+
+# ---- the loader's refusals -----------------------------------------------
+
+@pytest.mark.parametrize("field", ["class", "assessor", "reference", "date"])
+def test_every_required_field_is_required(tmp_path, field):
+    """An assessment nobody can be asked about is not evidence, it is an
+    assertion with no address -- the same refusal an indicator pack gets for
+    a missing source or licence."""
+    broken = "\n".join(line for line in EVIDENCE.splitlines()
+                        if not line.strip().startswith(field))
+    with pytest.raises(asr.EvidenceError) as exc:
+        load(tmp_path, broken)
+    assert field in str(exc.value)
+
+
+def test_an_unknown_class_is_refused(tmp_path):
+    """Silently ignoring it would mean the operator believed they had
+    recorded coverage they had not."""
+    with pytest.raises(asr.EvidenceError) as exc:
+        load(tmp_path, EVIDENCE.replace('"network"', '"netwrok"'))
+    assert "netwrok" in str(exc.value)
+
+
+def test_a_class_recorded_twice_is_refused(tmp_path):
+    """Which assessment the row described would depend on file order."""
+    with pytest.raises(asr.EvidenceError) as exc:
+        load(tmp_path, EVIDENCE + EVIDENCE)
+    assert "twice" in str(exc.value)
+
+
+def test_a_future_date_is_refused(tmp_path):
+    """A row cannot report as fresher than today. Without this, dating an
+    assessment in 2099 would keep it permanently out of the stale list."""
+    with pytest.raises(asr.EvidenceError) as exc:
+        load(tmp_path, EVIDENCE.replace('"2026-11-10"', '"2099-01-01"'))
+    assert "future" in str(exc.value)
+
+
+def test_a_malformed_date_is_refused(tmp_path):
+    with pytest.raises(asr.EvidenceError):
+        load(tmp_path, EVIDENCE.replace('"2026-11-10"', '"last November"'))
+
+
+def test_an_unknown_status_is_refused(tmp_path):
+    with pytest.raises(asr.EvidenceError):
+        load(tmp_path, EVIDENCE.replace('"assessed"', '"brilliant"'))
+
+
+def test_a_negative_finding_count_is_refused(tmp_path):
+    with pytest.raises(asr.EvidenceError):
+        load(tmp_path, EVIDENCE.replace("findings  = 7", "findings  = -1"))
+
+
+def test_an_empty_evidence_file_is_refused(tmp_path):
+    """A file that records nothing would quietly widen nothing, and the
+    operator would believe they had pointed at something."""
+    with pytest.raises(asr.EvidenceError) as exc:
+        load(tmp_path, "# nothing here\n")
+    assert "records nothing" in str(exc.value)
+
+
+def test_a_missing_evidence_file_is_refused(tmp_path):
+    with pytest.raises(asr.EvidenceError):
+        asr.load_evidence(tmp_path / "absent.toml")
+
+
+def test_the_template_is_valid_and_refused_until_filled_in(tmp_path):
+    """The shipped template has to parse -- otherwise --init-evidence hands
+    somebody a file that cannot be read -- and its placeholder values are
+    CHANGE-ME, so it is useless until edited rather than silently recording
+    an assessment by "CHANGE-ME Security Ltd"."""
+    path = evidence_file(tmp_path, asr.EVIDENCE_TEMPLATE)
+    loaded = asr.load_evidence(path, today=TODAY)
+    assert "network" in loaded
+    assert "CHANGE-ME" in loaded["network"]["assessor"]
+
+
+# ---------------------------------------------------------------------------
+# Coverage over time
+#
+# --no-worse-than answers "did we slip?". This answers "are we getting
+# better?", which is the question somebody has to put to a board.
+# ---------------------------------------------------------------------------
+
+def stored(generated, **statuses):
+    """A ledger dict as an earlier run would have written it.
+
+    A class left out of `statuses` is left out of the ledger entirely, which
+    is how a ledger written by an older version looks: not NOT ASSESSED, but
+    absent.
+    """
+    return {
+        "tool": asr.LEDGER_TOOL,
+        "generated": generated,
+        "entries": [{"key": key, "status": status}
+                    for key, status in statuses.items()],
+    }
+
+
+def current(**statuses):
+    return asr.Ledger(
+        generated="2026-11-27T12:00:00Z",
+        entries=[asr.LedgerEntry(key, asr.CLASS_BY_KEY[key].label,
+                                 asr.CLASS_BY_KEY[key].tier, status)
+                 for key, status in statuses.items()])
+
+
+def test_a_class_the_older_ledger_never_had_is_not_a_past_gap():
+    """The whole point. web_surface arrived in this version, so an August
+    ledger has no row for it -- and showing that as NOT ASSESSED would
+    invent a gap nobody left and make today's new class look like a
+    recovery."""
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED,
+                web_surface=asr.STATUS_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_ASSESSED))])
+    assert trend.rows["web_surface"] == [asr.TREND_ABSENT,
+                                         asr.STATUS_ASSESSED]
+    assert "web_surface" in trend.arrived
+    # And it is not counted as an improvement, because there is nothing to
+    # have improved from.
+    assert [key for key, _a, _b in trend.improved] == []
+
+
+def test_the_absent_marker_is_explained_in_the_rendering():
+    trend = asr.build_trend(
+        current(web_surface=asr.STATUS_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z"))])
+    text = asr.text_trend(trend)
+    assert "had no such class" in text
+    assert "not the same as nobody looking" in text
+
+
+def test_ledgers_are_ordered_by_when_they_were_written():
+    """A trend whose x-axis is argv is not a trend."""
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED),
+        [("later.json", stored("2026-10-01T09:00:00Z",
+                               source_code=asr.STATUS_PARTIAL)),
+         ("earlier.json", stored("2026-08-01T09:00:00Z",
+                                 source_code=asr.STATUS_FAILED))])
+    assert [p.source for p in trend.points] == [
+        "earlier.json", "later.json", "this run"]
+    assert trend.rows["source_code"] == [
+        asr.STATUS_FAILED, asr.STATUS_PARTIAL, asr.STATUS_ASSESSED]
+
+
+def test_two_ledgers_with_the_same_timestamp_are_refused():
+    """Otherwise which came first depends on the shell's glob expansion."""
+    same = "2026-08-01T09:00:00Z"
+    with pytest.raises(asr.AssuranceError) as exc:
+        asr.build_trend(current(source_code=asr.STATUS_ASSESSED),
+                        [("a.json", stored(same)), ("b.json", stored(same))])
+    assert "share the timestamp" in str(exc.value)
+
+
+def test_a_ledger_with_no_timestamp_cannot_be_placed():
+    with pytest.raises(asr.AssuranceError) as exc:
+        asr.build_trend(current(source_code=asr.STATUS_ASSESSED),
+                        [("nostamp.json", stored(""))])
+    assert "no \"generated\" timestamp" in str(exc.value)
+
+
+def test_improvement_and_degradation_are_both_reported():
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED,
+                dependencies=asr.STATUS_NOT_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_PARTIAL,
+                            dependencies=asr.STATUS_ASSESSED))])
+    assert [k for k, _a, _b in trend.improved] == ["source_code"]
+    assert [k for k, _a, _b in trend.degraded] == ["dependencies"]
+    text = asr.text_trend(trend)
+    assert "Improved:" in text
+    assert "DEGRADED:" in text
+
+
+def test_two_points_are_called_a_comparison_not_a_trend():
+    """Every figure in this module carries its denominator, and a direction
+    drawn through two points is the easiest one to over-read."""
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_PARTIAL))])
+    assert trend.span == 2
+    text = asr.text_trend(trend)
+    assert "This is a comparison, not a trend" in text
+
+
+def test_three_points_drop_the_caveat_and_state_the_span():
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED),
+        [("q2.json", stored("2026-05-01T09:00:00Z",
+                            source_code=asr.STATUS_FAILED)),
+         ("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_PARTIAL))])
+    text = asr.text_trend(trend)
+    assert "3 ledger(s)" in text
+    assert "not a trend" not in text
+
+
+def test_a_status_is_never_truncated_in_the_table():
+    """At ten characters NOT ASSESSED printed as "NOT ASSESS", and a
+    truncated status in the one table somebody reads can be read as a
+    different word."""
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_NOT_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_NOT_ASSESSED))])
+    text = asr.text_trend(trend)
+    assert "NOT ASSESSED" in text
+    assert "NOT ASSESS " not in text.replace("NOT ASSESSED", "")
+
+
+def test_a_class_seen_only_once_is_neither_better_nor_worse():
+    """One data point is not a direction."""
+    trend = asr.build_trend(
+        current(web_surface=asr.STATUS_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z"))])
+    assert trend.improved == []
+    assert trend.degraded == []
+
+
+def test_the_trend_serialises_for_a_pipeline():
+    trend = asr.build_trend(
+        current(source_code=asr.STATUS_ASSESSED),
+        [("q3.json", stored("2026-08-01T09:00:00Z",
+                            source_code=asr.STATUS_PARTIAL))])
+    data = trend.to_dict()
+    assert data["span"] == 2
+    assert data["improved"] == [{"class": "source_code",
+                                 "from": "PARTIAL", "to": "ASSESSED"}]
+    assert data["points"][-1]["label"] == "now"

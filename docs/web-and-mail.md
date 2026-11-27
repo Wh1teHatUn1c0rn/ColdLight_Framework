@@ -24,7 +24,7 @@ python coldlight.py web audit example.com --no-ct --no-cve --fail-on high
 | **Paths** | the HTTP-to-HTTPS redirect, and `/.well-known/security.txt` |
 | **Surface** | every subdomain in Certificate Transparency |
 
-Feed the result into a report with `engagement --web web.json`. Its findings
+`web audit` also runs as the **web surface** stage of `coldlight assess` (`--web URL`, or a `[stages.web]` table), and has its own row in the assurance ledger — so a run that audited no URL says so rather than leaving the question out. Feed a standalone audit into a report with `engagement --web web.json`. Its findings
 arrive under a *Web surface* heading, and the three things the audit could
 not determine — that it observed rather than tested, software whose version
 was not disclosed, and a Certificate Transparency lookup that failed — are

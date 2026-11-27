@@ -11,6 +11,9 @@ looked at** — so a report with few findings reads as reassurance when it may
 simply be narrow. This makes that the headline artifact.
 
 ```bash
+coldlight assurance assessment/ --init-evidence evidence.toml  # record others' work
+coldlight assurance assessment/ --evidence evidence.toml
+coldlight assurance assessment/ --trend q1.json --trend q2.json  # over time
 coldlight assurance assessment/              # or it prints automatically after `assess`
 coldlight assurance assessment/ --require-complete   # exit 1 if a class went unexamined
 coldlight assurance assessment/ --json ledger.json   # keep this run's ledger
@@ -101,12 +104,92 @@ it. The percentage is gone; the unit figure is explicitly scoped ("within
 those examined classes"), and the finding count carries "reflects ONLY the
 classes marked ASSESSED". A test asserts no bare percentage is ever printed.
 
+### Work done outside ColdLight
+
+The ledger names seven classes it cannot assess — network, web application
+logic, cloud and IAM, identity, wireless, physical, mobile. Without a record
+of the other assessments they all read as *nobody looked*, which makes this a
+statement about one tool rather than about the engagement.
+
+```bash
+coldlight assurance --init-evidence evidence.toml   # a commented template
+coldlight assurance assessment/ --evidence evidence.toml
+```
+
+```toml
+[[evidence]]
+class     = "network"
+assessor  = "Acme Pentest Ltd"
+reference = "ACME-2026-114"
+date      = "2026-11-10"
+status    = "assessed"
+findings  = 7
+```
+
+This is also the feature most able to do harm, because it is a way to write
+coverage into the ledger that no scan produced. Four refusals shape it:
+
+**1. It is attributed, never absorbed.** The status is `ELSEWHERE`, not
+`ASSESSED`. Every rendering names the assessor and the reference, including
+the one line in the class list somebody skims.
+
+**2. The row rests on an assertion, and says so.** ColdLight cannot open the
+other team's report, confirm it exists, or check that it says what the file
+claims — and every rendering states that. Without it the feature is a
+laundromat: write four lines of TOML, get a complete-looking ledger. Evidence
+older than a year is reported as *past coverage rather than current*.
+
+**3. It cannot overwrite a class ColdLight scans.** A dependency scan that
+FAILED stays FAILED. Otherwise the first use of this would be to paper over a
+broken stage, and rule one of this module would have a documented bypass. For
+those classes the evidence is recorded *beside* the scan's own verdict.
+
+**4. Their findings stay out of ColdLight's count.** `Findings: N` is printed
+under *"reflects ONLY the classes marked ASSESSED or PARTIAL"*, so another
+team's seven are reported on their own line and never added in.
+
+All four fields — class, assessor, reference, date — are required, and the
+file is refused without them. An assessment nobody can be asked about is not
+evidence; it is an assertion with no address. The same refusal an indicator
+pack gets for a missing source or licence.
+
+### Coverage over time
+
+`--no-worse-than` compares this run against one earlier one, which answers
+*did we slip?*. It cannot answer *are we getting better?*, which is the
+question somebody has to put to a board with a budget.
+
+```bash
+coldlight assurance assessment/ --trend q1.json --trend q2.json --trend q3.json
+```
+
+```
+COVERAGE OVER TIME — 4 ledger(s)
+
+  class                            2026-05-01   2026-08-01   2026-10-01          now
+  ------------------------------ ------------ ------------ ------------ ------------
+  Source code (static analysis)        FAILED      PARTIAL     ASSESSED     ASSESSED
+  Web surface posture                      --           --           -- NOT ASSESSED
+```
+
+**A class that did not exist is not a regression.** Web surface posture
+arrived in this version, so a ledger from August has no row for it. Rendering
+that absence as NOT ASSESSED would invent a gap in the past and present
+today's new class as a recovery from a failure nobody ever had — so it reads
+`--`, and the classes added since the earliest ledger are listed separately.
+
+Ledgers are ordered by their own `generated` timestamp, not by the order they
+were typed; two sharing a timestamp are refused rather than silently ordered.
+And two points are called a comparison rather than a trend, for the same
+reason every other figure here carries its denominator.
+
 ### Statuses
 
 | Status | Meaning |
 |--------|---------|
 | `ASSESSED` | Examined; the finding count is meaningful |
 | `PARTIAL` | Examined, but incompletely — e.g. 45 SBOM components unmappable, or DKIM inconclusive. The ratio shows the gap |
+| `ELSEWHERE` | Somebody else assessed it. Their name, their reference, their finding count — and ColdLight has not seen their report |
 | `NOT ASSESSED` | **Unknown, not clean.** Nobody looked, with the reason stated |
 | `FAILED` | The stage ran and broke; the error is carried through |
 

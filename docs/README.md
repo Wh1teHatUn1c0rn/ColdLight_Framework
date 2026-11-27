@@ -14,12 +14,13 @@ the things it refuses.
 | [install.md](install.md) | `pip install`, the stdlib-only guarantee, and the two commands that need a checkout |
 | [console.md](console.md) | The window: eight tabs, the wording behind them, and freezing it into a standalone exe |
 | [building.md](building.md) | The single-file bundle for a box with no pip, the shared TLS trust store, CI, and what the test suite asserts |
+| [ci-integration.md](ci-integration.md) | SARIF output and the composite GitHub Action, for findings in the Security tab |
 
 ## Running an assessment
 
 | | |
 |---|---|
-| [assess.md](assess.md) | `doctor` for preflight, then `assess`: ten stages, one command, and why a failed stage exits `2` |
+| [assess.md](assess.md) | `doctor` for preflight, then `assess`: eleven stages, one command, and why a failed stage exits `2` |
 | [scanning.md](scanning.md) | `scan deps` / `sbom` / `code` / `history` / `ai` — findings, severity provenance, and baselines |
 | [indicators.md](indicators.md) | `scan ioc` and `ioc import`: five surfaces, expiry, corroboration, and STIX |
 | [web-and-mail.md](web-and-mail.md) | `web audit` for HTTP/TLS posture, `mail audit` for spoofability |

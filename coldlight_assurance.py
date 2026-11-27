@@ -41,6 +41,10 @@ STATUS_ASSESSED = "ASSESSED"
 STATUS_PARTIAL = "PARTIAL"
 STATUS_NOT_ASSESSED = "NOT ASSESSED"
 STATUS_FAILED = "FAILED"
+# Assessed, but not by this tool. Distinct from ASSESSED on purpose: the work
+# was somebody else's, the finding count is theirs, and ColdLight has not seen
+# their report. Collapsing the two would let four lines of TOML read as a scan.
+STATUS_ELSEWHERE = "ELSEWHERE"
 
 # Classes ColdLight can assess itself.
 TIER_COVERED = "covered"
@@ -51,8 +55,12 @@ TIER_EXTERNAL = "external"
 _STATUS_RANK = {
     STATUS_FAILED: 0,
     STATUS_NOT_ASSESSED: 1,
-    STATUS_PARTIAL: 2,
-    STATUS_ASSESSED: 3,
+    # Above "nobody looked" and below anything this tool examined itself.
+    # Only the ORDER is used, by --no-worse-than; the numbers are never
+    # stored, so renumbering does not invalidate an existing ledger.
+    STATUS_ELSEWHERE: 2,
+    STATUS_PARTIAL: 3,
+    STATUS_ASSESSED: 4,
 }
 
 
@@ -97,6 +105,17 @@ CLASSES: tuple[CheckClass, ...] = (
                     "demonstrated this way but never disproved -- a resisted "
                     "probe set is not a robust model."),
     CheckClass("email_auth", "Email authentication", TIER_COVERED, "domains"),
+    CheckClass("web_surface", "Web surface posture", TIER_COVERED,
+               "URLs",
+               note="Read, not probed: response headers, cookie flags, the "
+                    "TLS versions still accepted, the certificate, the "
+                    "HTTP-to-HTTPS redirect, two well-known paths, and the "
+                    "hostnames a public Certificate Transparency log shows. "
+                    "No parameter, form, path or port was tested, so this row "
+                    "says whether a control is present -- never that the "
+                    "application behind it is sound. Application logic and "
+                    "authorisation are a separate class, and an external "
+                    "one."),
     CheckClass("awareness", "Human susceptibility", TIER_COVERED,
                "recorded actions",
                note="Counts observed behaviour. There is no denominator: the "
@@ -154,6 +173,7 @@ STAGE_NAMES = {
     "ai_ml": "AI/ML systems",
     "ai_runtime": "AI runtime behaviour",
     "email_auth": "email posture",
+    "web_surface": "web surface",
     "awareness": "awareness",
     "ioc": "indicators",
     "detection": "detection artifacts",
@@ -170,6 +190,185 @@ class AssuranceError(ValueError):
 # Ledger
 # ---------------------------------------------------------------------------
 
+# An external assessment older than this is reported as stale. A network test
+# from four years ago is not current coverage of a network that has changed
+# since, and an ELSEWHERE row with no age beside it would imply otherwise.
+EVIDENCE_STALE_DAYS = 365
+
+
+EVIDENCE_TEMPLATE = '''# Work done outside ColdLight.
+#
+# The ledger lists seven classes it cannot assess -- network, web application
+# logic, cloud and IAM, identity, wireless, physical, mobile. Without this
+# file they all read as "nobody looked", which is a statement about one tool
+# rather than about the engagement. Record the other assessments here and the
+# ledger describes the whole of it.
+#
+# What this does NOT do:
+#
+#   * It never reports the work as ColdLight's. The row reads ELSEWHERE, with
+#     the assessor's name on it.
+#   * It never verifies anything. ColdLight cannot open the other team's
+#     report, and every rendering says so. This file is a record of your
+#     assertion, and it is presented to the reader as one.
+#   * It never changes a class ColdLight scans itself. A failed dependency
+#     scan stays FAILED; external work on the same class is recorded beside
+#     that verdict, not instead of it.
+#
+# All four fields are required. An assessment nobody can be asked about is
+# not evidence, so there is no default for any of them.
+
+[[evidence]]
+class     = "network"            # network, web_app, cloud_config, identity,
+                                 # wireless, physical, mobile
+assessor  = "CHANGE-ME Security Ltd"
+reference = "CHANGE-ME-2026-001"  # their report or engagement id
+date      = "2026-01-01"          # YYYY-MM-DD, when they did the work
+status    = "assessed"            # assessed | partial
+findings  = 0                     # optional: how many THEY reported
+note      = "Scope: external perimeter and internal infrastructure."
+
+# [[evidence]]
+# class     = "web_app"
+# assessor  = "CHANGE-ME Security Ltd"
+# reference = "CHANGE-ME-2026-002"
+# date      = "2026-01-15"
+# status    = "partial"
+# note      = "Authenticated testing of the customer portal only."
+'''
+
+
+class EvidenceError(AssuranceError):
+    """An evidence file that cannot be trusted to mean what it says."""
+
+
+def load_evidence(path: str | Path, *, today=None) -> dict[str, dict]:
+    """Read a record of assessments done outside ColdLight.
+
+    Returns {class key: attribution}. Four fields are required and the file
+    is refused without them:
+
+        class      which ledger class was assessed
+        assessor   who did it
+        reference  their report or engagement id
+        date       when, as YYYY-MM-DD
+
+    The refusal is the same one indicator packs get for a missing source or
+    licence, and for the same reason. This row will appear in a client's
+    coverage statement; an entry nobody can be asked about is not evidence,
+    it is an assertion with no address. Defaulting any of the four would mean
+    this tool inventing an attribution, which is worse than having none.
+    """
+    import datetime
+    import tomllib
+
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise EvidenceError(f"no such evidence file: {file_path}")
+    try:
+        data = tomllib.loads(file_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - tomllib raises its own type
+        raise EvidenceError(f"{file_path} is not valid TOML: {exc}") from exc
+
+    entries = data.get("evidence")
+    if not isinstance(entries, list) or not entries:
+        raise EvidenceError(
+            f"{file_path}: no [[evidence]] entries. An evidence file that "
+            f"records nothing would quietly widen nothing.")
+
+    today = today or datetime.date.today()
+    out: dict[str, dict] = {}
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise EvidenceError(f"{file_path}: entry {index} is not a table")
+
+        missing = [field_name for field_name in
+                   ("class", "assessor", "reference", "date")
+                   if not str(entry.get(field_name, "") or "").strip()]
+        if missing:
+            raise EvidenceError(
+                f"{file_path}: entry {index} is missing "
+                f"{', '.join(missing)}. This row goes into a client's "
+                f"coverage statement, and an assessment nobody can be asked "
+                f"about is an assertion with no address.")
+
+        key = str(entry["class"]).strip()
+        if key not in CLASS_BY_KEY:
+            raise EvidenceError(
+                f"{file_path}: entry {index} names the class {key!r}, which "
+                f"is not one this ledger has. Known: "
+                f"{', '.join(sorted(CLASS_BY_KEY))}")
+        if key in out:
+            raise EvidenceError(
+                f"{file_path}: {key} is recorded twice. Which assessment "
+                f"the row described would depend on file order.")
+
+        raw_date = str(entry["date"]).strip()
+        try:
+            when = datetime.date.fromisoformat(raw_date)
+        except ValueError as exc:
+            raise EvidenceError(
+                f"{file_path}: entry {index} has date {raw_date!r}; "
+                f"expected YYYY-MM-DD") from exc
+        if when > today:
+            raise EvidenceError(
+                f"{file_path}: entry {index} is dated {raw_date}, which is "
+                f"in the future. A row cannot report as fresher than today.")
+
+        status = str(entry.get("status", "assessed")).strip().lower()
+        if status not in ("assessed", "partial"):
+            raise EvidenceError(
+                f"{file_path}: entry {index} has status {status!r}; "
+                f"expected 'assessed' or 'partial'.")
+
+        findings = entry.get("findings")
+        if findings is not None and (not isinstance(findings, int)
+                                     or findings < 0):
+            raise EvidenceError(
+                f"{file_path}: entry {index} has findings {findings!r}; "
+                f"expected a non-negative whole number, or nothing at all.")
+
+        age = (today - when).days
+        out[key] = {
+            "assessor": str(entry["assessor"]).strip(),
+            "reference": str(entry["reference"]).strip(),
+            "date": raw_date,
+            "age_days": age,
+            "stale": age > EVIDENCE_STALE_DAYS,
+            "partial": status == "partial",
+            "findings": findings,
+            "note": str(entry.get("note", "") or "").strip(),
+            "source": str(file_path),
+        }
+    return out
+
+
+def evidence_reason(attribution: dict) -> str:
+    """The one-line account of an external assessment.
+
+    Carries the caveat, not just the attribution. ColdLight cannot open the
+    other team's report, confirm it exists, or check that it says what the
+    evidence file claims -- and a row that stated the assessor without
+    stating that would read as a verified fact.
+    """
+    parts = [f"assessed by {attribution['assessor']}",
+             f"ref {attribution['reference']}",
+             f"dated {attribution['date']}"]
+    line = "; ".join(parts)
+    if attribution["stale"]:
+        line += (f" -- {attribution['age_days']} days old, so this is a "
+                 f"record of past coverage rather than current")
+    if attribution["note"]:
+        # The operator's note may or may not end in a full stop, and the
+        # caveat below always begins a sentence.
+        note = attribution["note"].rstrip(".")
+        line += f". {note}"
+    line += (". Recorded from the evidence file on the operator's word: "
+             "ColdLight has not seen this report and cannot confirm what it "
+             "covered.")
+    return line
+
+
 @dataclass
 class LedgerEntry:
     key: str
@@ -182,6 +381,11 @@ class LedgerEntry:
     unit: str = ""
     reason: str = ""
     note: str = ""
+    # Who assessed this, under what reference, and when -- present only on an
+    # ELSEWHERE row, or beside a scan that also has external work recorded.
+    # Kept as its own field rather than folded into `reason` so a consumer
+    # reading the JSON cannot mistake an attribution for a finding.
+    evidence: dict | None = None
 
     @property
     def ratio(self) -> str:
@@ -191,6 +395,20 @@ class LedgerEntry:
 
     @property
     def examined(self) -> bool:
+        """Did anybody look? Including somebody who was not this tool.
+
+        ELSEWHERE counts, because the question --require-complete asks is
+        whether a class went unexamined in the ENGAGEMENT, and a network
+        pentest somebody else ran is an answer to that. What it does not
+        count for is `assessed_here`, which is what the finding total and
+        the headline sentence are scoped to.
+        """
+        return self.status in (STATUS_ASSESSED, STATUS_PARTIAL,
+                               STATUS_ELSEWHERE)
+
+    @property
+    def assessed_here(self) -> bool:
+        """Did THIS tool examine it? The scope of every number it prints."""
         return self.status in (STATUS_ASSESSED, STATUS_PARTIAL)
 
     def to_dict(self) -> dict:
@@ -217,7 +435,13 @@ class Ledger:
 
     @property
     def examined_classes(self) -> int:
-        return sum(1 for e in self.covered if e.examined)
+        """Covered classes THIS tool examined -- the headline's scope."""
+        return sum(1 for e in self.covered if e.assessed_here)
+
+    @property
+    def elsewhere(self) -> list[LedgerEntry]:
+        """Classes somebody else assessed, recorded on the operator's word."""
+        return [e for e in self.entries if e.status == STATUS_ELSEWHERE]
 
     @property
     def unexamined(self) -> list[LedgerEntry]:
@@ -229,7 +453,20 @@ class Ledger:
 
     @property
     def total_findings(self) -> int:
-        return sum(e.findings for e in self.entries)
+        """Findings from classes THIS tool assessed.
+
+        Scoped deliberately. The ledger prints this under "reflects ONLY the
+        classes marked ASSESSED or PARTIAL", and an ELSEWHERE row carrying
+        seven of another team's findings would make that sentence false
+        without changing a word of it. Their count is reported beside their
+        row, with their name on it.
+        """
+        return sum(e.findings for e in self.entries if e.assessed_here)
+
+    @property
+    def elsewhere_findings(self) -> int:
+        """Findings other people reported. Never added to the above."""
+        return sum(e.findings for e in self.elsewhere)
 
     def unit_coverage(self) -> tuple[int, int]:
         """(checked, total) summed over classes that report a denominator."""
@@ -364,7 +601,8 @@ def _coverage(paths) -> _Coverage:
     return cov
 
 
-def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
+def build_ledger(out_dir: str | Path, manifest: dict | None = None,
+                 evidence: dict[str, dict] | None = None) -> Ledger:
     """Derive the ledger from an assessment output directory.
 
     `manifest` lets the orchestrator pass stage statuses directly, since it
@@ -594,6 +832,45 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
                 "email_auth", STATUS_NOT_ASSESSED,
                 reason="no domain was audited"))
 
+    # ---- web surface posture --------------------------------------------
+    web_files = sorted(directory.glob("web*.json"))
+    if web_files:
+        findings = 0
+        undetermined: list[str] = []
+        for path in web_files:
+            data = _load(path)
+            findings += len(data.get("findings") or [])
+            target = str(data.get("url", "") or "?")
+            # The web module records two kinds of "could not tell" on
+            # purpose. Both belong here: a PARTIAL row with the reason is
+            # the difference between "checked" and "checked what it could".
+            for item in data.get("software") or []:
+                if isinstance(item, dict) and item.get("inconclusive"):
+                    undetermined.append(
+                        f"{target}: no version disclosed, so nothing could be "
+                        f"cross-referenced")
+                    break
+            if data.get("subdomain_note"):
+                undetermined.append(
+                    f"{target}: the Certificate Transparency lookup did not "
+                    f"complete, so the set of exposed hostnames is unknown")
+        status = STATUS_PARTIAL if undetermined else STATUS_ASSESSED
+        ledger.entries.append(_entry(
+            "web_surface", status, findings=findings,
+            checked=len(web_files), total=len(web_files),
+            reason="; ".join(undetermined)))
+    else:
+        status = _stage_status(manifest, STAGE_NAMES["web_surface"])
+        if status == "failed":
+            ledger.entries.append(_entry(
+                "web_surface", STATUS_FAILED,
+                reason=_stage_error(manifest, STAGE_NAMES["web_surface"])
+                or "the stage did not complete"))
+        else:
+            ledger.entries.append(_entry(
+                "web_surface", STATUS_NOT_ASSESSED,
+                reason="no URL was audited"))
+
     # ---- awareness -------------------------------------------------------
     awareness_status = _stage_status(manifest, STAGE_NAMES["awareness"])
     if awareness_status == "ok":
@@ -754,15 +1031,44 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None) -> Ledger:
                        "known tool were not looked for"))
 
     # ---- classes this tool cannot assess at all --------------------------
+    evidence = evidence or {}
     for spec in CLASSES:
-        if spec.tier == TIER_EXTERNAL:
+        if spec.tier != TIER_EXTERNAL:
+            continue
+        attribution = evidence.get(spec.key)
+        if attribution is None:
             ledger.entries.append(_entry(
                 spec.key, STATUS_NOT_ASSESSED, reason=EXTERNAL_REASON))
+            continue
+        # ELSEWHERE, never ASSESSED. The work was somebody else's, the
+        # finding count is theirs, and this tool has not seen their report.
+        ledger.entries.append(_entry(
+            spec.key, STATUS_ELSEWHERE,
+            findings=attribution["findings"] or 0,
+            reason=evidence_reason(attribution),
+            evidence=dict(attribution)))
+
+    # ---- external work recorded against a class we scan ourselves --------
+    #
+    # Rule 3: it does not change the status. A dependency scan that FAILED
+    # stays FAILED, because otherwise the first use of this feature would be
+    # to paper over a broken stage -- and "a failed stage is never a clean
+    # stage" would have a documented bypass. The attribution is attached
+    # beside the scan's own verdict instead, so the reader sees both.
+    for entry in ledger.entries:
+        attribution = evidence.get(entry.key)
+        if attribution is None or entry.tier == TIER_EXTERNAL:
+            continue
+        entry.evidence = dict(attribution)
+        beside = (f"Also assessed outside ColdLight: "
+                  f"{evidence_reason(attribution)}")
+        entry.reason = f"{entry.reason} {beside}".strip()
 
     return ledger
 
 
-def build_from_run(run_result, out_dir: str | Path) -> Ledger:
+def build_from_run(run_result, out_dir: str | Path,
+                   evidence: dict[str, dict] | None = None) -> Ledger:
     """Convenience wrapper for the orchestrator: the artifacts are on disk by
     the time this is called, so the directory is the single source of truth."""
     return build_ledger(out_dir)
@@ -1038,6 +1344,191 @@ def _comparison_lines(comparison: LedgerComparison) -> list[str]:
 # Rendering
 # ---------------------------------------------------------------------------
 
+# A class absent from an older ledger. NOT the same as NOT ASSESSED: the
+# ledger of the day simply had no such class, so nobody could have looked.
+# Rendering the two alike would invent a gap in the past and show today's
+# new class as a recovery from a failure that never happened.
+TREND_ABSENT = "--"
+
+
+@dataclass(frozen=True)
+class TrendPoint:
+    """One ledger in a series."""
+    label: str
+    generated: str
+    source: str
+
+
+@dataclass
+class Trend:
+    """How each class's status moved across several ledgers."""
+    points: list[TrendPoint] = field(default_factory=list)
+    # class key -> one status (or TREND_ABSENT) per point, in order
+    rows: dict[str, list[str]] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def span(self) -> int:
+        return len(self.points)
+
+    def _moved(self, direction: int) -> list[tuple[str, str, str]]:
+        """(key, first known status, last status) where the rank moved."""
+        out = []
+        for key, statuses in self.rows.items():
+            known = [st for st in statuses if st != TREND_ABSENT]
+            if not known:
+                # A class absent from every ledger in the series, which
+                # happens while a series spans a version that did not have
+                # it. Guarded because known[0] below would raise.
+                #
+                # One known status needs no guard: first IS last, so the
+                # delta is zero and neither direction fires.
+                continue
+            first, last = known[0], known[-1]
+            delta = _STATUS_RANK[last] - _STATUS_RANK[first]
+            if (delta > 0) if direction > 0 else (delta < 0):
+                out.append((key, first, last))
+        return sorted(out)
+
+    @property
+    def improved(self) -> list[tuple[str, str, str]]:
+        return self._moved(1)
+
+    @property
+    def degraded(self) -> list[tuple[str, str, str]]:
+        return self._moved(-1)
+
+    @property
+    def arrived(self) -> list[str]:
+        """Classes the earliest ledger did not have at all."""
+        return sorted(key for key, statuses in self.rows.items()
+                      if statuses[0] == TREND_ABSENT
+                      and statuses[-1] != TREND_ABSENT)
+
+    def to_dict(self) -> dict:
+        return {
+            "points": [asdict(p) for p in self.points],
+            "rows": {k: list(v) for k, v in self.rows.items()},
+            "span": self.span,
+            "improved": [{"class": k, "from": a, "to": b}
+                         for k, a, b in self.improved],
+            "degraded": [{"class": k, "from": a, "to": b}
+                         for k, a, b in self.degraded],
+            "classes_added_since_the_first": self.arrived,
+        }
+
+
+def build_trend(current: Ledger, earlier: list[tuple[str, dict]]) -> Trend:
+    """Order several ledgers by when they were written and track each class.
+
+    `earlier` is [(path, ledger dict)]; `current` is appended as the last
+    point. Ordering is by each ledger's own `generated` stamp rather than by
+    argument order, because a trend whose x-axis is argv is not a trend.
+    """
+    series: list[tuple[str, str, dict]] = []
+    for source, data in earlier:
+        series.append((str(data.get("generated", "") or ""), source, data))
+
+    stamps = [stamp for stamp, _src, _d in series]
+    duplicates = {stamp for stamp in stamps
+                  if stamp and stamps.count(stamp) > 1}
+    if duplicates:
+        raise AssuranceError(
+            f"two or more ledgers share the timestamp "
+            f"{sorted(duplicates)[0]!r}, so which came first would depend on "
+            f"the order they were typed. Pass them in separate runs, or "
+            f"regenerate one.")
+    missing = [src for stamp, src, _d in series if not stamp]
+    if missing:
+        raise AssuranceError(
+            f"{missing[0]}: carries no \"generated\" timestamp, so it cannot "
+            f"be placed in a series.")
+
+    series.sort(key=lambda item: item[0])
+
+    trend = Trend()
+    statuses_by_point: list[dict[str, str]] = []
+    for stamp, source, data in series:
+        trend.points.append(TrendPoint(label=stamp[:10], generated=stamp,
+                                       source=source))
+        statuses_by_point.append({
+            str(e.get("key", "")): str(e.get("status", ""))
+            for e in data.get("entries", []) or []
+            if isinstance(e, dict)
+        })
+    trend.points.append(TrendPoint(label="now", generated=current.generated,
+                                   source=current.source or "this run"))
+    statuses_by_point.append({e.key: e.status for e in current.entries})
+
+    for spec in CLASSES:
+        trend.labels[spec.key] = spec.label
+        trend.rows[spec.key] = [
+            point.get(spec.key, TREND_ABSENT) for point in statuses_by_point
+        ]
+    return trend
+
+
+def text_trend(trend: Trend) -> str:
+    """The trend as a table, with its denominator stated."""
+    out: list[str] = []
+    out.append("")
+    out.append("=" * 72)
+    out.append(f"COVERAGE OVER TIME — {trend.span} ledger(s)")
+    out.append("=" * 72)
+    out.append("")
+    if trend.span < 3:
+        out.append(f"Only {trend.span} point(s). This is a comparison, not a "
+                   f"trend; a direction needs more than two.")
+        out.append("")
+
+    # Wide enough for the longest status, not just the longest column
+    # heading. At ten characters NOT ASSESSED printed as "NOT ASSESS", and a
+    # truncated status in the one table somebody reads is worse than a wide
+    # table: "NOT ASSESS" can be read as a different word.
+    width = max(len(st) for st in _STATUS_RANK)
+    width = max(width, *(len(p.label) for p in trend.points))
+    header = "  " + f"{'class':<30}" + "".join(
+        f" {p.label:>{width}}" for p in trend.points)
+    out.append(header)
+    out.append("  " + "-" * 30 + "".join(
+        " " + "-" * width for _ in trend.points))
+
+    for key, statuses in trend.rows.items():
+        label = trend.labels[key][:30]
+        cells = "".join(f" {st:>{width}}" for st in statuses)
+        out.append(f"  {label:<30}{cells}")
+
+    out.append("")
+    out.append(f"'{TREND_ABSENT}' means that ledger had no such class — the "
+               f"version that wrote it could not assess this at all. That is "
+               f"not the same as nobody looking.")
+
+    if trend.arrived:
+        out.append("")
+        out.append("Classes added since the earliest ledger "
+                   "(so their history starts later):")
+        for key in trend.arrived:
+            out.append(f"   - {trend.labels[key]}")
+
+    if trend.improved:
+        out.append("")
+        out.append("Improved:")
+        for key, was, now in trend.improved:
+            out.append(f"   - {trend.labels[key]}: {was} -> {now}")
+
+    if trend.degraded:
+        out.append("")
+        out.append("DEGRADED:")
+        for key, was, now in trend.degraded:
+            out.append(f"   - {trend.labels[key]}: {was} -> {now}")
+    elif trend.span >= 2:
+        out.append("")
+        out.append("No class is worse than it was in the earliest ledger "
+                   "compared.")
+
+    return "\n".join(out)
+
+
 def text_ledger(ledger: Ledger,
                 comparison: LedgerComparison | None = None) -> str:
     out: list[str] = []
@@ -1056,14 +1547,27 @@ def text_ledger(ledger: Ledger,
     out.append("")
     out.append("  Not covered by this tool (separate assessment required):")
     for entry in ledger.external:
-        out.append(f"    {entry.label}")
+        if entry.status == STATUS_ELSEWHERE:
+            # Named with its assessor right here, so the one line somebody
+            # skims cannot be read as "ColdLight covered this".
+            who = (entry.evidence or {}).get("assessor", "another assessor")
+            out.append(f"    {entry.label} — assessed by {who} "
+                       f"(ELSEWHERE, see below)")
+        else:
+            out.append(f"    {entry.label}")
 
     out.append("")
     checked, total = ledger.unit_coverage()
-    out.append(f"Examined {ledger.examined_classes} of "
-               f"{len(ledger.covered)} class(es) in this tool's scope; "
-               f"{len(ledger.external)} further class(es) are outside it "
-               f"entirely.")
+    recorded = [e for e in ledger.external
+                if e.status == STATUS_ELSEWHERE]
+    headline = (f"Examined {ledger.examined_classes} of "
+                f"{len(ledger.covered)} class(es) in this tool's scope; "
+                f"{len(ledger.external)} further class(es) are outside it "
+                f"entirely")
+    if recorded:
+        headline += (f", {len(recorded)} of which were assessed elsewhere "
+                     f"and recorded here on the operator's word")
+    out.append(headline + ".")
     if total:
         # Deliberately NOT presented as an overall coverage percentage. The
         # denominator here is only the classes that actually ran, so a bare
@@ -1073,6 +1577,13 @@ def text_ledger(ledger: Ledger,
                    f"unit(s) checked.")
     out.append(f"Findings: {ledger.total_findings} — this count reflects ONLY "
                f"the classes marked ASSESSED or PARTIAL above.")
+    if ledger.elsewhere_findings:
+        # Reported separately and never added in. Folding somebody else's
+        # findings into that total would change what the sentence above
+        # means without changing a word of it.
+        out.append(f"A further {ledger.elsewhere_findings} finding(s) were "
+                   f"reported by other assessors; they are NOT in the count "
+                   f"above, which covers only what ColdLight examined.")
 
     unexamined = [e for e in ledger.covered if not e.examined]
     if unexamined:
@@ -1088,6 +1599,12 @@ def text_ledger(ledger: Ledger,
         out.append("")
         out.append("Partial coverage:")
         for entry in partial:
+            out.append(f"   - {entry.label}: {entry.reason}")
+
+    if ledger.elsewhere:
+        out.append("")
+        out.append("Assessed elsewhere — recorded, NOT verified by ColdLight:")
+        for entry in ledger.elsewhere:
             out.append(f"   - {entry.label}: {entry.reason}")
 
     notes = [e for e in ledger.covered if e.note and e.examined]
@@ -1121,11 +1638,48 @@ def markdown_ledger(ledger: Ledger,
                    f"| {entry.ratio} |")
     out.append("")
 
+    recorded = [e for e in ledger.external if e.status == STATUS_ELSEWHERE]
+    if recorded:
+        # In the client report this table is the coverage statement, so the
+        # attribution and the caveat travel with the row rather than sitting
+        # in a footnote somebody may not reach.
+        out.append("### Assessed outside ColdLight")
+        out.append("")
+        out.append("Recorded from the engagement's evidence file. ColdLight "
+                   "has **not** seen these reports and cannot confirm what "
+                   "they covered.")
+        out.append("")
+        out.append("| Check class | Assessed by | Reference | Date "
+                   "| Findings |")
+        out.append("|-------------|-------------|-----------|------"
+                   "|----------|")
+        for entry in recorded:
+            ev = entry.evidence or {}
+            count = ev.get("findings")
+            out.append(f"| {entry.label} | {ev.get('assessor', '—')} "
+                       f"| {ev.get('reference', '—')} "
+                       f"| {ev.get('date', '—')} "
+                       f"| {'—' if count is None else count} |")
+            if ev.get("stale"):
+                out.append(f"| | *{ev['age_days']} days old — past "
+                           f"coverage, not current* | | | |")
+        out.append("")
+
     checked, total = ledger.unit_coverage()
-    out.append(f"**Examined {ledger.examined_classes} of "
-               f"{len(ledger.covered)} class(es)** in this tool's scope; "
-               f"{len(ledger.external)} further class(es) are outside it "
-               f"entirely.")
+    headline = (f"**Examined {ledger.examined_classes} of "
+                f"{len(ledger.covered)} class(es)** in this tool's scope; "
+                f"{len(ledger.external)} further class(es) are outside it "
+                f"entirely")
+    if recorded:
+        headline += (f", {len(recorded)} of which were assessed elsewhere "
+                     f"and recorded on the operator's word")
+    out.append(headline + ".")
+    if ledger.elsewhere_findings:
+        out.append("")
+        out.append(f"A further **{ledger.elsewhere_findings} finding(s)** "
+                   f"were reported by other assessors. They are **not** "
+                   f"counted among this assessment's findings, which cover "
+                   f"only what ColdLight examined.")
     if total:
         out.append("")
         out.append(f"Within those examined classes: {checked} of {total} "

@@ -1497,3 +1497,83 @@ def test_the_digest_surface_names_sha256_in_the_report(tmp_path):
     text = ioc.text_report(result)
     assert "SHA-256" in text
     assert "file digest" in text
+
+
+# ---------------------------------------------------------------------------
+# `ioc lint` -- check a pack before an engagement, not during one
+# ---------------------------------------------------------------------------
+
+def test_the_lint_report_names_every_surface_including_empty_ones():
+    """A surface with no indicator is not a surface that came back clean, so
+    it is named rather than omitted -- the same rule the scan's own report
+    follows."""
+    pack = ioc.load_pack(_example_pack())
+    report = ioc.lint_report(pack, today=date(2026, 11, 27))
+    for kind in ioc.KINDS:
+        assert kind in report
+
+
+def test_a_surface_no_indicator_covers_is_called_not_covered():
+    pack = ioc.load_pack(_example_pack())
+    thin = ioc.Pack(
+        name=pack.name, version=pack.version, source=pack.source,
+        license=pack.license, retrieved=pack.retrieved,
+        indicators=tuple(i for i in pack.indicators
+                         if i.kind == ioc.KIND_FILE_CONTENT))
+    report = ioc.lint_report(thin, today=date(2026, 11, 27))
+    assert "NOT COVERED" in report
+    assert "nothing would be looked for here" in report
+
+
+def test_the_lint_report_counts_what_the_pack_can_still_vouch_for():
+    """The ledger's denominator is live indicators, not files. An expired one
+    is carried and never used, so a lint that counted it would overstate what
+    a scan with this pack would examine."""
+    pack = ioc.load_pack(_example_pack())
+    today = date(2026, 11, 27)
+    report = ioc.lint_report(pack, today=today)
+    live = len(pack.active(today))
+    assert f"{live} of {len(pack.indicators)}" in report
+    assert "Expired" in report
+    assert "never counted in --fail-on" in report
+
+
+def test_the_lint_report_judges_freshness_the_way_the_scan_does():
+    """Computed through Pack.is_stale, not re-derived. A linter that called a
+    pack fresh while the scanner called it stale would be worse than none."""
+    pack = ioc.load_pack(_example_pack())
+    much_later = date(2027, 6, 1)
+    assert pack.is_stale(much_later) is True
+    assert "STALE" in ioc.lint_report(pack, today=much_later)
+    assert "Fresh" in ioc.lint_report(pack, today=date(2026, 11, 27))
+
+
+def test_the_lint_report_refuses_to_vouch_for_the_pack_itself():
+    """A digest answers "are these the bytes I checked". Nothing in this tool
+    knows what a genuine pack looks like, and saying otherwise would be the
+    one claim an operator should not take from here."""
+    pack = ioc.load_pack(_example_pack())
+    report = ioc.lint_report(pack, today=date(2026, 11, 27))
+    assert "not something this tool can establish" in report
+    assert "verify the" in report
+
+
+def test_the_pack_digest_is_the_file_digest():
+    import hashlib
+
+    expected = hashlib.sha256(_example_pack().read_bytes()).hexdigest()
+    assert ioc.pack_digest(_example_pack()) == expected
+
+
+def test_a_pack_where_nothing_alerts_alone_says_so():
+    """A scan with such a pack can only ever report pairs, and an operator
+    should know that before the engagement rather than from an empty report
+    afterwards."""
+    pack = ioc.load_pack(_example_pack())
+    waiting = ioc.Pack(
+        name=pack.name, version=pack.version, source=pack.source,
+        license=pack.license, retrieved=pack.retrieved,
+        indicators=tuple(i for i in pack.active(date(2026, 11, 27))
+                         if not i.stands_alone))
+    report = ioc.lint_report(waiting, today=date(2026, 11, 27))
+    assert "can only ever report pairs" in report

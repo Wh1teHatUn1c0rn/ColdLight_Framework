@@ -526,6 +526,89 @@ def _add_exploit_intel_args(parser) -> None:
                              "or to avoid the one-off index download)")
 
 
+# Scans that take --sarif, mapped to the baseline source whose fingerprints
+# keep one finding identifiable across commits. A scan missing from here gets
+# no partialFingerprints, and GitHub then re-keys results on file and line and
+# reports every finding below an edit as newly introduced.
+SARIF_SOURCES = {
+    "code": "code",
+    "ai": "ai",
+    "history": "history",
+    "deps": "dep",
+    "sbom": "dep",
+    "ioc": "ioc",
+}
+
+
+def _add_sarif_arg(parser) -> None:
+    """--sarif, beside --json rather than instead of it.
+
+    `--json` is in people's pipelines already, and a flag whose output format
+    changes under them is worse than a second flag.
+    """
+    parser.add_argument("--sarif", default=None, metavar="PATH",
+                        help="also write SARIF 2.1.0 (for GitHub code "
+                             "scanning and other SARIF viewers)")
+
+
+def _sarif_notes(result) -> list[str]:
+    """The coverage statement, as SARIF notifications.
+
+    SARIF carries findings and has no field for what nobody read, which is
+    this framework's entire argument -- so an upload without these would let
+    a clean Security tab stand for a scan that read one of two lockfiles.
+    Every note is something the scan itself recorded; nothing is inferred.
+    """
+    notes: list[str] = []
+
+    for entry in getattr(result, "manifests_not_read", None) or []:
+        path, ecosystem = (entry if isinstance(entry, (tuple, list))
+                           else (entry, ""))
+        notes.append(
+            f"NOT READ: {path} is a dependency file this version has no "
+            f"parser for ({ecosystem}). What it declares was not checked, "
+            f"which is unknown rather than clean.")
+
+    for reason, count in (getattr(result, "not_checked_reasons", None)
+                          or {}).items():
+        notes.append(
+            f"NOT CHECKED: {count} component(s) -- {reason}. Absence of a "
+            f"finding for these is absence of a lookup.")
+
+    for note in getattr(result, "notes", None) or []:
+        notes.append(str(note))
+
+    if getattr(result, "assessed", True) is False:
+        notes.append(
+            "NOT ASSESSED: the scan could not cover its target, so the "
+            "results below are incomplete. Treat this as unknown.")
+
+    return notes
+
+
+def _write_sarif(path: str, source: str, result, *, root=None) -> None:
+    """Write one SARIF run for a finished scan.
+
+    `executionSuccessful` follows the scan's own verdict rather than the
+    write succeeding: a scan that refused to assess its target reports false
+    here, so a viewer cannot read the upload as a completed assessment.
+    """
+    import coldlight_sarif as sf
+
+    assessed = getattr(result, "assessed", True)
+    _write_json(path, sf.sarif_report(
+        getattr(result, "findings", result),
+        source=SARIF_SOURCES.get(source, source),
+        tool_version=__version__,
+        notes=_sarif_notes(result),
+        root=root,
+        successful=bool(assessed),
+        exit_description=("" if assessed else
+                          "the scan did not assess its target; these "
+                          "results are incomplete"),
+    ))
+
+
 def _write_json(path: str, payload: dict) -> None:
     import json
     Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -671,6 +754,8 @@ def cmd_scan_deps(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, vi.json_report(result))
+    if args.sarif:
+        _write_sarif(args.sarif, "deps", result, root=args.path)
 
     gated = _apply_baseline("dep", result.findings, args)
     if gated is not None:
@@ -746,6 +831,8 @@ def cmd_scan_sbom(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, vi.json_report(result))
+    if args.sarif:
+        _write_sarif(args.sarif, "sbom", result)
 
     gated = _apply_baseline("dep", result.findings, args)
     if gated is not None:
@@ -785,6 +872,12 @@ def cmd_scan_history(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, hist.json_report(result))
+    if args.sarif:
+        # Written BEFORE the exit-2 return below, and carrying
+        # executionSuccessful: false. A refused scan still has
+        # something worth uploading; what it must not do is upload it
+        # as a completed assessment.
+        _write_sarif(args.sarif, "history", result, root=args.path)
 
     if not result.assessed:
         # A shallow or truncated history must never exit 0: that would make
@@ -823,6 +916,8 @@ def cmd_scan_ai(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, ai.json_report(result))
+    if args.sarif:
+        _write_sarif(args.sarif, "ai", result, root=args.path)
 
     gated = _apply_baseline("ai", result.findings, args, root=args.path)
     if gated is not None:
@@ -853,6 +948,8 @@ def cmd_scan_code(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, cs.json_report(result))
+    if args.sarif:
+        _write_sarif(args.sarif, "code", result, root=args.path)
 
     gated = _apply_baseline("code", result.findings, args, root=args.path)
     if gated is not None:
@@ -903,6 +1000,8 @@ def cmd_scan_ioc(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_json(args.json, ioc.json_report(result))
+    if args.sarif:
+        _write_sarif(args.sarif, "ioc", result, root=args.path)
 
     if args.fail_on:
         try:
@@ -915,6 +1014,59 @@ def cmd_scan_ioc(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"error: {exc}")
             return 2
+    return 0
+
+
+def cmd_ioc_lint(args: argparse.Namespace) -> int:
+    """Check a pack loads, and say what it would and would not cover."""
+    import coldlight_ioc as ioc
+
+    try:
+        digest = ioc.pack_digest(args.pack)
+    except OSError as exc:
+        print(f"error: cannot read {args.pack}: {exc}")
+        return 2
+
+    if args.expect_sha256:
+        expected = args.expect_sha256.strip().lower()
+        if expected != digest:
+            # Exit 2, not 1. This pack is not the file you verified, so
+            # nothing has been established about it -- a different answer
+            # from "it loaded and here is what is wrong with it".
+            print(f"error: {args.pack} does not match the digest you "
+                  f"expected.")
+            print(f"  expected : {expected}")
+            print(f"  actual   : {digest}")
+            print("  This is not the file you verified. Nothing below would "
+                  "tell you anything about it, so nothing is printed.")
+            return 2
+        print(f"digest matches: {digest}")
+        print()
+
+    try:
+        pack = ioc.load_pack(args.pack)
+    except ioc.IocError as exc:
+        # The same refusal `scan ioc` would give, which is the whole point of
+        # linting: a pack this rejects is a pack the scan rejects.
+        print(f"error: {exc}")
+        print()
+        print("`scan ioc --pack` would refuse this pack for the same reason. "
+              "A pack that")
+        print("cannot be fully evaluated is refused rather than partly run, "
+              "because a")
+        print("clean scan of a surface nothing looked at is the worst result "
+              "available.")
+        return 2
+
+    print(ioc.lint_report(pack, digest=digest,
+                          stale_after=args.stale_after
+                          if args.stale_after is not None
+                          else ioc.STALE_AFTER_DAYS))
+
+    if args.json:
+        payload = pack.to_dict()
+        payload["sha256"] = digest
+        _write_json(args.json, payload)
     return 0
 
 
@@ -1631,8 +1783,32 @@ def cmd_assurance(args: argparse.Namespace) -> int:
     """Show what an assessment examined — and what nobody looked at."""
     import coldlight_assurance as asr
 
+    if args.init_evidence:
+        target = Path(args.init_evidence)
+        if target.exists():
+            # A record of who performed what is not something to overwrite
+            # on a typo.
+            print(f"error: {target} already exists; not overwriting it")
+            return 2
+        target.write_text(asr.EVIDENCE_TEMPLATE, encoding="utf-8")
+        print(f"Evidence template written to {target}")
+        print("  Fill in the assessor, reference and date for each class "
+              "somebody else assessed.")
+        return 0
+
+    evidence = None
+    if args.evidence:
+        # Exits 2, not 1. An unreadable evidence file means the ledger is
+        # missing coverage it was told about, and printing it as a finished
+        # ledger would understate the engagement.
+        try:
+            evidence = asr.load_evidence(args.evidence)
+        except asr.AssuranceError as exc:
+            print(f"error: {exc}")
+            return 2
+
     try:
-        ledger = asr.build_ledger(args.source)
+        ledger = asr.build_ledger(args.source, evidence=evidence)
     except asr.AssuranceError as exc:
         print(f"error: {exc}")
         return 2
@@ -1654,6 +1830,19 @@ def cmd_assurance(args: argparse.Namespace) -> int:
     if comparison is not None:
         data["comparison"] = comparison.to_dict()
 
+    trend = None
+    if args.trend:
+        # Exits 2 like --no-worse-than: a series that could not be built did
+        # not run, which is a different answer from a series that found
+        # nothing wrong.
+        try:
+            earlier = [(path, asr.load_ledger(path)) for path in args.trend]
+            trend = asr.build_trend(ledger, earlier)
+        except asr.AssuranceError as exc:
+            print(f"error: {exc}")
+            return 2
+        data["trend"] = trend.to_dict()
+
     if args.format == "md":
         print(asr.markdown_ledger(ledger, comparison))
     elif args.format == "json":
@@ -1661,6 +1850,8 @@ def cmd_assurance(args: argparse.Namespace) -> int:
         print(json.dumps(data, indent=2))
     else:
         print(asr.text_ledger(ledger, comparison))
+        if trend is not None:
+            print(asr.text_trend(trend))
 
     if args.json:
         _write_json(args.json, data)
@@ -1939,6 +2130,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_deps.add_argument("--verbose", "-v", action="store_true")
     p_deps.add_argument("--quiet", "-q", action="store_true", help="no progress counter")
     p_deps.add_argument("--json", default=None, help="write the full report here")
+    _add_sarif_arg(p_deps)
     _add_baseline_args(p_deps)
     _add_exploit_intel_args(p_deps)
     p_deps.set_defaults(func=cmd_scan_deps)
@@ -1957,6 +2149,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sbom.add_argument("--verbose", "-v", action="store_true")
     p_sbom.add_argument("--quiet", "-q", action="store_true")
     p_sbom.add_argument("--json", default=None, help="write the full report here")
+    _add_sarif_arg(p_sbom)
     _add_baseline_args(p_sbom)
     _add_exploit_intel_args(p_sbom)
     p_sbom.set_defaults(func=cmd_scan_sbom)
@@ -1971,6 +2164,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="exit 1 if any finding is >= this")
     p_ai.add_argument("--no-fix-hints", action="store_true")
     p_ai.add_argument("--json", default=None, help="write the full report here")
+    _add_sarif_arg(p_ai)
     _add_baseline_args(p_ai)
     p_ai.set_defaults(func=cmd_scan_ai)
 
@@ -1995,6 +2189,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="exit 1 if any finding is >= this")
     p_hist.add_argument("--json", default=None,
                         help="write the full report here")
+    _add_sarif_arg(p_hist)
     _add_baseline_args(p_hist)
     p_hist.set_defaults(func=cmd_scan_history)
 
@@ -2009,6 +2204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_code.add_argument("--no-fix-hints", action="store_true",
                         help="omit remediation guidance from the report")
     p_code.add_argument("--json", default=None, help="write the full report here")
+    _add_sarif_arg(p_code)
     _add_baseline_args(p_code)
     p_code.set_defaults(func=cmd_scan_code)
 
@@ -2035,14 +2231,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_ioc.add_argument("--no-notes", action="store_true",
                        help="omit per-indicator notes from the report")
     p_ioc.add_argument("--json", default=None, help="write the full report here")
+    _add_sarif_arg(p_ioc)
     p_ioc.set_defaults(func=cmd_scan_ioc)
 
     # --- indicator packs ---------------------------------------------------
 
     p_packs = sub.add_parser(
-        "ioc", help="indicator packs: import a published STIX 2.1 bundle "
-                    "into one")
+        "ioc", help="indicator packs: check one, or import a published "
+                    "STIX 2.1 bundle into one")
     packs_sub = p_packs.add_subparsers(dest="ioc_action", required=True)
+
+    p_lint = packs_sub.add_parser(
+        "lint",
+        help="check an indicator pack loads, and what it would cover")
+    p_lint.add_argument("pack", help="the pack file to check")
+    p_lint.add_argument("--expect-sha256", default=None, metavar="HEX",
+                        help="refuse unless the pack has this digest -- the "
+                             "one you recorded when you verified it")
+    p_lint.add_argument("--stale-after", type=int, default=None,
+                        metavar="DAYS",
+                        help="freshness window to judge it against "
+                             f"(default: the module's own)")
+    p_lint.add_argument("--json", default=None, metavar="PATH",
+                        help="write the pack's metadata and digest here")
+    p_lint.set_defaults(func=cmd_ioc_lint)
 
     p_import = packs_sub.add_parser(
         "import",
@@ -2351,6 +2563,10 @@ def build_parser() -> argparse.ArgumentParser:
                                "either flag alone is refused")
     p_assess.add_argument("--domain", action="append", default=None,
                           help="audit this domain's email posture")
+    p_assess.add_argument("--web", action="append", default=None,
+                          metavar="URL",
+                          help="audit this URL's HTTP/TLS surface posture "
+                               "(repeatable)")
     p_assess.add_argument("--no-fetch", action="store_true",
                           help="email stage: DNS only, skip the MTA-STS fetch")
     p_assess.add_argument("--hits", default=None, metavar="DB",
@@ -2359,6 +2575,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="also emit Sigma rules, ATT&CK layer, checklist")
     p_assess.add_argument("--vex", default=None, metavar="JSON",
                           help="VEX triage file")
+    p_assess.add_argument("--evidence", default=None, metavar="TOML",
+                          help="record assessments done outside ColdLight "
+                               "(coldlight assurance --init-evidence)")
     p_assess.add_argument("--config", default=None,
                           help="campaign.toml, for engagement id / authorization")
     p_assess.add_argument("--client", default=None)
@@ -2395,6 +2614,16 @@ def build_parser() -> argparse.ArgumentParser:
                                   "assessment)")
     p_assurance.add_argument("--format", default="text",
                              choices=["text", "md", "json"])
+    p_assurance.add_argument("--trend", action="append", default=None,
+                             metavar="LEDGER.json",
+                             help="an earlier ledger to place in a series "
+                                  "(repeatable); shows coverage over time")
+    p_assurance.add_argument("--evidence", default=None, metavar="TOML",
+                             help="record assessments done outside ColdLight "
+                                  "(see --init-evidence)")
+    p_assurance.add_argument("--init-evidence", default=None, metavar="TOML",
+                             help="write a commented evidence template and "
+                                  "exit")
     p_assurance.add_argument("--json", default=None,
                              help="also write the ledger here")
     p_assurance.add_argument("--require-complete", action="store_true",

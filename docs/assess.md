@@ -153,6 +153,17 @@ coldlight assess --init assessment.toml     # scaffold a commented profile
 coldlight assess --profile assessment.toml
 ```
 
+There are **eleven stages**: dependencies, SBOM, source code, git history,
+AI/ML systems, indicators, AI runtime behaviour, email posture, **web
+surface**, awareness and detection artifacts. A stage runs only when its
+inputs are configured, so a profile naming three of them runs three.
+
+The web stage takes `--web URL` or a `[stages.web]` table, and reads the same
+HTTP, TLS and surface posture `web audit` does. It applies **no baseline**,
+and its summary says so: a response header a third party serves today is an
+observation of their current configuration, not a backlog of yours to accept
+and carry.
+
 ```
 Assessment: dependencies, source code, AI/ML systems, email posture, detection artifacts
 Output    : out

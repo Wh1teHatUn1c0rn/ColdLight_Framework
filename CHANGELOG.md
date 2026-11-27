@@ -155,6 +155,146 @@ All notable changes to ColdLight. Format loosely follows
   the expensive part.
 
 ### Added
+- **`web audit` reaches `assess` and the ledger.** It had its own report
+  category since it was wired in, but no stage in the orchestrator and no row
+  in the coverage ledger -- so `coldlight assess` could not run it, and a
+  client whose website nobody looked at got a ledger that did not say so.
+  That is the exact failure the ledger exists to prevent, happening in the
+  ledger. There are eleven stages and eleven covered classes now.
+
+  The stage applies **no baseline**, and its summary says so. A response
+  header a third party serves today is an observation of their current
+  configuration, not a backlog of ours to accept and carry.
+
+- **Sixteen dependency lockfile formats, up from five.** Python
+  (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`), npm (`yarn.lock` v1
+  and berry, `pnpm-lock.yaml` v5 to v9), Maven (`gradle.lockfile`, `pom.xml`),
+  `composer.lock`, `packages.lock.json`, `Package.resolved`. Four remain
+  unparsed and still report NOT READ: `Gemfile.lock`, `bun.lockb`,
+  `mix.lock`, `pubspec.lock`.
+
+  ColdLight is a Python tool whose dependency scan could not read a modern
+  Python project: a repository managed by uv or Poetry got a NOT READ line and
+  a PARTIAL coverage row. The point of each parser is the denominator, not the
+  findings.
+
+  **Every name format was checked against the live OSV API rather than
+  inferred**, because a wrong package name returns an empty advisory list,
+  which is indistinguishable from a clean package. `SwiftURL` keys on
+  `github.com/apple/swift-nio`; the same URL with its scheme, or with `.git`
+  on the end, answers with nothing. Two of three plausible spellings would
+  have reported every Swift dependency in an estate as carrying nothing known.
+
+  PyPI names are PEP 503 normalised for the same reason, and
+  `parse_requirements` was brought into line -- two readers of one ecosystem
+  disagreeing about names is how one of them comes back clean.
+
+  `pom.xml` **refuses a document carrying a DOCTYPE**, which stands in for
+  defusedxml: that is a third-party package and the runtime is stdlib-only, so
+  the attack surface is removed rather than hardened against. Every entity
+  attack on `xml.etree` needs `<!ENTITY>`, and those live only inside a
+  DOCTYPE. And a version inherited from a parent POM, declared in
+  `<dependencyManagement>` or written as `${property}` is reported NOT
+  CHECKED, because resolving it would mean fetching POMs over the network.
+
+  `pnpm-lock.yaml` and `yarn.lock` are read **without a YAML parser**: pyyaml
+  at runtime would be this project's first dependency, and "no dependencies at
+  all" is why the tool can be dropped on a jump box.
+
+- **SARIF 2.1.0 output (`--sarif`) on all six scans, and a composite GitHub
+  Action.** Findings land in the Security tab, annotated on the pull request
+  that introduced them, with `partialFingerprints` from the existing baseline
+  so one finding stays one finding across commits.
+
+  **The coverage statement travels with them.** SARIF carries findings and has
+  no field for what nobody read, so an upload without it would hand a reader a
+  clean Security tab for a scan that read one of two lockfiles. Unparsed
+  manifests, unmappable components and uncovered surfaces become
+  `toolExecutionNotifications`; a scan that refused to assess its target
+  reports `executionSuccessful: false` with the reason. Severity provenance
+  survives as a property and a tag, so a 9.0 from our rule table and a 9.0
+  from NVD are not indistinguishable in somebody's dashboard.
+
+- **The ledger can record work done outside ColdLight** (`assurance
+  --evidence`, `--init-evidence`, and `[evidence]` in an assess profile), so
+  it describes the engagement rather than this tool's slice of it. Four
+  refusals shape the feature, because it is the one thing here that can write
+  coverage no scan produced:
+
+  1. **Attributed, never absorbed.** The status is `ELSEWHERE`, not ASSESSED,
+     and the assessor is named on the row somebody skims.
+  2. **The row says it was not verified.** ColdLight cannot open the other
+     team's report; every rendering states that. Without it the feature is a
+     laundromat. Evidence over a year old reports as past coverage.
+  3. **It cannot overwrite a class ColdLight scans.** A failed dependency scan
+     stays FAILED -- otherwise "a failed stage is never a clean stage" would
+     have a documented bypass.
+  4. **Their findings stay out of our count**, which is printed under
+     "reflects ONLY the classes marked ASSESSED or PARTIAL".
+
+- **`assurance --trend`**, coverage across several ledgers. **A class that did
+  not exist is not a regression**: web surface posture arrived in this version,
+  so an older ledger has no row for it, and rendering that as NOT ASSESSED
+  would invent a gap in the past and present today's new class as a recovery
+  from a failure nobody had. Ledgers are ordered by their own timestamp, not
+  by argument order; two sharing one are refused rather than silently ordered;
+  and two points are called a comparison, not a trend.
+
+- **`coldlight ioc lint`** -- check a pack loads, and what it would and would
+  not cover, before an engagement rather than during one. It calls the same
+  `load_pack` the scanner calls, so "lint clean" and "the scanner accepts
+  this" cannot drift apart. `--expect-sha256` confirms the bytes are the ones
+  you verified and exits **2** on a mismatch: this is not the file you
+  checked, so nothing has been established about it.
+
+- **`doctor` predicts a missing tkinter.** `gui` is the first line of the
+  README's quick start and the preflight said nothing about it. The check
+  **imports** rather than calling `find_spec`, which is the whole point: on
+  Debian and Ubuntu the Python half of tkinter ships with the stdlib while
+  `_tkinter` does not, so a check written the idiomatic way passes on exactly
+  the machine it exists to warn about. It does not try to open a window, and
+  says so -- a preflight that can block on an X connection costs more than
+  the command it precedes.
+
+### Fixed
+- **`web audit --fail-on` could silently never fire.** `meets_threshold`
+  looked a finding's severity up in an upper-cased table without normalising
+  it, so a finding written `"high"` would sit in the report at HIGH and clear
+  a `--fail-on high` gate. Every WebFinding the module builds is uppercase
+  today, which made it a convention rather than a guarantee. A gate that does
+  not fire is the worst failure available here: the build goes green and
+  nothing says why.
+
+- **The yarn name split took the last `@` instead of the first.** Correct for
+  `@babel/core@7.23.0` and wrong for a berry patch descriptor:
+  `left-pad@patch:left-pad@1.3.0#./p.patch` split from the right yields the
+  package name `left-pad@patch:left-pad`. A version never contains `@`, so
+  the first one is always the separator. Found by the test for patched
+  packages; every ordinary entry parsed correctly.
+
+### Changed
+- The Python lockfiles are recognised outside `MANIFESTS`, where
+  `requirements*.txt` already lives. Putting all four in at one precedence
+  tripped the project's own invariant -- a tie keeps both files -- and the
+  test that caught it was right. But distinct precedences were not the fix:
+  the precedence column "only ever orders alternative spellings of the same
+  answer", and `uv.lock` does not resolve a tree more precisely than
+  `poetry.lock`. Ranking them would silently drop whichever lost, which during
+  a migration is as likely to be the authoritative file. Both are read, and
+  `scan_components` de-duplicates the overlap.
+
+  `yarn.lock` and `pnpm-lock.yaml` do go in that table, because outside it
+  they would not supersede `package.json` -- and every pinned dependency
+  would then be checked from the lockfile AND reported unchecked from
+  `package.json`'s ranges.
+
+- 2,305 tests, up from 2,154. 150 new tests and 105 mutation probes across the
+  ten additions; every probe fired, and six found tests that were passing for
+  the wrong reason -- among them a gradle fixture with no comment line to
+  exercise the comment check, and a pnpm test that watched the output list
+  while the mutation's damage landed in the skip list.
+
+### Added
 - **`engagement --web`, so a web audit reaches the report.** Findings arrive
   under a Web surface heading. What the loader is careful about is the notes:
   the three things a web audit could not determine — that it observed rather

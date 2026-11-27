@@ -503,6 +503,104 @@ _REQUIRED_INDICATOR_FIELDS = ("id", "kind", "value", "uniqueness",
                               "verification", "tier", "title")
 
 
+def pack_digest(path: str | Path) -> str:
+    """The pack file's SHA-256, for recording what you verified.
+
+    Not a provenance check. It answers "are these the bytes I looked at
+    before", which is the question an operator can actually act on; nothing
+    here knows what a genuine pack looks like.
+    """
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def lint_report(pack: Pack, *, digest: str = "", today=None,
+                stale_after: int = STALE_AFTER_DAYS) -> str:
+    """What a pack is, and what it would and would not cover.
+
+    Every judgement here comes from the methods `scan ioc` uses -- age_days,
+    is_stale, active, expired, stands_alone -- rather than being computed a
+    second way. A linter that called a pack fresh while the scanner called it
+    stale would be worse than no linter: the whole value is that the two
+    agree.
+
+    Written to be read BEFORE an engagement, so it leads with the two things
+    that decide whether the pack is usable: how fresh it is, and which
+    surfaces it leaves untouched. A surface with no indicator is not a
+    surface that came back clean.
+    """
+    today = today or _today()
+    age = pack.age_days(today)
+    active = pack.active(today)
+    expired = pack.expired(today)
+
+    out: list[str] = []
+    out.append("=" * 70)
+    out.append(f"Pack: {pack.name} {pack.version}")
+    out.append("=" * 70)
+    out.append(f"source     : {pack.source}")
+    out.append(f"licence    : {pack.license}")
+    out.append(f"retrieved  : {pack.retrieved} ({age} day(s) ago)")
+    if digest:
+        out.append(f"sha256     : {digest}")
+    out.append(f"indicators : {len(pack.indicators)}")
+    out.append("")
+
+    if pack.is_stale(today, after=stale_after):
+        out.append(f"STALE: older than {stale_after} days. The scan will "
+                   f"still run every")
+        out.append("  indicator and will downgrade the assurance row to "
+                   "PARTIAL. Freshness is a")
+        out.append("  coverage claim, not a finding -- \"I checked\" and "
+                   "\"I checked with current")
+        out.append("  intel\" are different sentences.")
+    else:
+        out.append(f"Fresh: within the {stale_after}-day window.")
+    out.append("")
+
+    out.append(f"Indicators this pack can still vouch for: "
+               f"{len(active)} of {len(pack.indicators)}")
+    if expired:
+        out.append("  Expired -- carried, but never matched and never "
+                   "counted in --fail-on:")
+        for indicator in expired:
+            out.append(f"    {indicator.id} (valid_until "
+                       f"{indicator.valid_until})")
+    out.append("")
+
+    out.append("Surfaces:")
+    for kind in KINDS:
+        covered = [i for i in active if i.kind == kind]
+        if covered:
+            out.append(f"  {kind:<16} {len(covered)} indicator(s)")
+        else:
+            # Named rather than omitted, for the reason an omitted row is
+            # read as a clean one.
+            out.append(f"  {kind:<16} NOT COVERED -- nothing would be "
+                       f"looked for here")
+    out.append("")
+
+    # stands_alone is a property on Indicator, not a method.
+    alone = [ind for ind in active if ind.stands_alone]
+    waits = [ind for ind in active if not ind.stands_alone]
+    out.append(f"Alerts on its own       : {len(alone)}")
+    out.append(f"Waits for corroboration : {len(waits)}")
+    if waits and not alone:
+        out.append("  Every live indicator here waits for a second marker, "
+                   "so a lone match")
+        out.append("  produces no finding. That is the design, not a fault -- "
+                   "but a scan with")
+        out.append("  this pack alone can only ever report pairs.")
+    out.append("")
+
+    out.append("This pack loads, so `scan ioc --pack` will accept it.")
+    out.append("Whether it is GENUINE is not something this tool can "
+               "establish: verify the")
+    out.append("download yourself, against the publisher, and record the "
+               "digest above.")
+    return "\n".join(out)
+
 def load_pack(path: str | Path) -> Pack:
     """Read one pack file, or refuse to.
 

@@ -1235,3 +1235,205 @@ def test_a_pack_with_no_usable_indicator_does_not_reach_the_report(tmp_path):
     assert result.report.findings == []
     assert not any("Known-tool indicator scan" in s
                    for s in result.report.sources)
+
+
+# ---------------------------------------------------------------------------
+# The web surface stage
+# ---------------------------------------------------------------------------
+
+def test_web_urls_configure_the_stage(tmp_path):
+    profile = ra.load_profile(write(tmp_path, "w.toml", """
+[stages.web]
+urls = ["https://corp.example.com"]
+"""))
+    assert profile.web_urls == ["https://corp.example.com"]
+    assert profile.configured_stages == ["web surface"]
+    # Both extras default on, as they do on the command.
+    assert profile.web_check_ct is True
+    assert profile.web_check_cve is True
+
+
+def test_the_web_extras_can_be_turned_off_in_the_profile(tmp_path):
+    profile = ra.load_profile(write(tmp_path, "w.toml", """
+[stages.web]
+urls = ["https://corp.example.com"]
+certificate_transparency = false
+cve_lookup = false
+"""))
+    assert profile.web_check_ct is False
+    assert profile.web_check_cve is False
+
+
+def test_web_flag_overrides_the_profile(tmp_path):
+    profile = ra.load_profile(write(tmp_path, "w.toml", """
+[stages.code]
+paths = ["src"]
+"""))
+
+    class Args:
+        web = ["https://late.example.com"]
+
+    merged = ra.merge_args(profile, Args())
+    assert merged.web_urls == ["https://late.example.com"]
+    assert "web surface" in merged.configured_stages
+
+
+def test_the_web_stage_writes_an_artifact_and_applies_no_baseline(
+        tmp_path, monkeypatch):
+    """new_findings stays None on purpose. Reporting 0 new would read as
+    'nothing changed since we accepted it' when nothing was ever accepted --
+    and `web audit` offers no --baseline for the same reason."""
+    import coldlight_web as web
+
+    captured = {}
+
+    def fake_audit(url, *, fetch=None, probe=None, discover=None, search=None):
+        captured["discover"] = discover
+        captured["search"] = search
+        return web.WebAudit(
+            url=url, host="corp.example.com", scheme="https",
+            findings=[web.WebFinding(check="CSP", severity="HIGH",
+                                     title="No Content-Security-Policy")])
+
+    monkeypatch.setattr(web, "audit_url", fake_audit)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    profile = ra.Profile(web_urls=["https://corp.example.com"],
+                         fail_on="high")
+    result = ra.stage_web(profile, out)
+
+    assert result.name == "web surface"
+    assert result.findings == 1
+    assert result.new_findings is None
+    assert result.gate_tripped is True
+    assert "no baseline applied" in result.summary
+    assert (out / "web.json").is_file()
+    payload = json.loads((out / "web.json").read_text(encoding="utf-8"))
+    assert payload["url"] == "https://corp.example.com"
+
+
+def test_turning_the_extras_off_passes_nothing_to_the_audit(
+        tmp_path, monkeypatch):
+    """The flags have to reach `audit_url`, not just the profile. Passing
+    `discover` regardless would query a third-party log the operator asked
+    this run not to touch."""
+    import coldlight_web as web
+
+    captured = {}
+
+    def fake_audit(url, *, fetch=None, probe=None, discover=None, search=None):
+        captured["discover"] = discover
+        captured["search"] = search
+        return web.WebAudit(url=url, host="h", scheme="https")
+
+    monkeypatch.setattr(web, "audit_url", fake_audit)
+    out = tmp_path / "out"
+    out.mkdir()
+    ra.stage_web(ra.Profile(web_urls=["https://h"], web_check_ct=False,
+                            web_check_cve=False), out)
+    assert captured["discover"] is None
+    assert captured["search"] is None
+
+
+def test_several_urls_get_numbered_artifacts(tmp_path, monkeypatch):
+    import coldlight_web as web
+
+    monkeypatch.setattr(
+        web, "audit_url",
+        lambda url, **kw: web.WebAudit(url=url, host="h", scheme="https"))
+    out = tmp_path / "out"
+    out.mkdir()
+    ra.stage_web(ra.Profile(web_urls=["https://a", "https://b"]), out)
+    assert (out / "web-1.json").is_file()
+    assert (out / "web-2.json").is_file()
+    assert not (out / "web.json").exists()
+
+
+def test_the_web_stage_reaches_the_deliverable(tmp_path, monkeypatch):
+    """A stage whose artifact never reaches `engagement` would produce a
+    report with no web section and a ledger row saying it was assessed."""
+    import coldlight_engagement as eng
+    seen = {}
+    real = eng.build_report
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(eng, "build_report", spy)
+    import coldlight_web as web
+    monkeypatch.setattr(
+        web, "audit_url",
+        lambda url, **kw: web.WebAudit(url=url, host="h", scheme="https"))
+
+    profile = ra.Profile(web_urls=["https://h"],
+                         out_dir=str(tmp_path / "out"), formats=["json"])
+    run = ra.run(profile)
+    assert "web surface" in [s.name for s in run.stages]
+    assert seen.get("web_paths"), "web artifacts never reached build_report"
+
+
+def test_the_preflight_knows_what_the_web_stage_needs():
+    """A stage missing from STAGE_NEEDS is silently absent from `doctor
+    --profile`, so an operator gets a clean preflight for a stage whose feed
+    is blocked."""
+    import coldlight_doctor as doc
+    assert "web surface" in doc.STAGE_NEEDS
+    assert "NVD (CVE records)" in doc.STAGE_NEEDS["web surface"]
+    needed = doc.needed_checks(["web surface"])
+    assert "NVD (CVE records)" in needed
+
+
+# ---------------------------------------------------------------------------
+# External evidence, validated before the run
+# ---------------------------------------------------------------------------
+
+def test_a_broken_evidence_file_is_a_configuration_error(tmp_path):
+    """It has to be caught HERE, not at ledger time.
+
+    `run()` wraps the ledger build in a bare except, because the ledger must
+    never break the run -- so a malformed evidence file reaching that point
+    silently removes the whole ledger, the one artifact this framework is
+    built around, from a run that still exits 0. validate_profile turns it
+    into exit 2 before any stage starts."""
+    bad = tmp_path / "evidence.toml"
+    bad.write_text('[[evidence]]\nclass = "network"\n', encoding="utf-8")
+
+    profile = ra.Profile(code_paths=["."], evidence_file=str(bad))
+    errors, _warnings = ra.validate_profile(profile)
+    assert any("evidence.file" in e for e in errors)
+    assert any("assessor" in e for e in errors)
+
+
+def test_a_good_evidence_file_passes_validation(tmp_path):
+    good = tmp_path / "evidence.toml"
+    good.write_text(
+        '[[evidence]]\nclass = "network"\nassessor = "A Ltd"\n'
+        'reference = "R-1"\ndate = "2026-01-01"\n', encoding="utf-8")
+    profile = ra.Profile(code_paths=["."], evidence_file=str(good))
+    errors, _warnings = ra.validate_profile(profile)
+    assert not [e for e in errors if "evidence" in e]
+
+
+def test_the_evidence_file_reaches_the_profile_from_toml(tmp_path):
+    profile = ra.load_profile(write(tmp_path, "e.toml", """
+[stages.code]
+paths = ["src"]
+
+[evidence]
+file = "evidence.toml"
+"""))
+    assert profile.evidence_file == "evidence.toml"
+
+
+def test_the_evidence_flag_overrides_the_profile(tmp_path):
+    profile = ra.load_profile(write(tmp_path, "e.toml", """
+[stages.code]
+paths = ["src"]
+"""))
+
+    class Args:
+        evidence = "late.toml"
+
+    assert ra.merge_args(profile, Args()).evidence_file == "late.toml"

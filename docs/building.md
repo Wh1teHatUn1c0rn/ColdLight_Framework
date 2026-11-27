@@ -12,7 +12,7 @@ Sometimes you are handed a jump box and told "assess this". No pip, no venv, no
 network to PyPI.
 
 ```bash
-python build_bundle.py --verify        # -> dist/coldlight-standalone.py  (468 KiB)
+python build_bundle.py --verify        # -> dist/coldlight-standalone.py  (502 KiB)
 
 # then just copy that one file and run it
 scp dist/coldlight-standalone.py host:/tmp/coldlight.py
@@ -41,19 +41,21 @@ rules quietly match nothing — a corrupted security tool that still reports
 payload, and the build proves it:
 
 ```
-[1/3] round-trip: 31 module(s) + 2 asset(s) OK -- byte-identical
-[2/3] test suite against extracted sources: 2111 passed, 43 skipped
+[1/3] round-trip: 32 module(s) + 2 asset(s) OK -- byte-identical
+[2/3] test suite against extracted sources: 2251 passed, 54 skipped
 [3/3] CLI smoke tests: 3 passed
 ```
 
 Step 2 is the one that matters: the suite runs against the code *extracted
 back out of the bundle*, so the file you ship is provably the code the tests
-passed on. The 43 skips are accounted for and expected — the 29 bundler
+passed on. The 54 skips are accounted for and expected — the 29 bundler
 tests plus 3 repo-metadata tests, 4 that read the example indicator pack and
 6 that read the example STIX bundle, none of which can run outside a checkout
 (`build_bundle.py` is a dev tool and is deliberately not embedded in its own
 output, and `examples/` is documentation rather than a module), and one
-signing test that needs GnuPG on the box. 2111 + 43 = the full 2154.
+signing test that needs GnuPG on the box, and the tests that read `action.yml`
+or the example pack — neither is a module, so neither is embedded.
+2251 + 54 = the full 2305.
 
 ### Auditable, and more capable than the wheel
 
@@ -148,7 +150,7 @@ bundle is in use before you hit it.
 pip install ".[dev]"
 pytest
 ```
-2,154 tests covering config loading/validation, the reporting layer (dedup,
+2,305 tests covering config loading/validation, the reporting layer (dedup,
 metrics, export, spreadsheet-formula neutralisation), the collector (the two
 tokens and that neither can do the other's job, landing-page label
 constraints, response headers and CSP nonces, rate-table pruning, the

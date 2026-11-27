@@ -71,6 +71,7 @@ MODULES = [
     "coldlight_qr",
     "coldlight_report",
     "coldlight_safelist",
+    "coldlight_sarif",
     "coldlight_sbom",
     "coldlight_sign",
     "coldlight_stix",

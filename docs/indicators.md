@@ -101,6 +101,37 @@ vouch for**, not files — `9/10` means one indicator had expired and was
 carried but not used. Which surfaces a pack covers does not change that count; the
 scan's own report and the deliverable's limitations are where that is stated.
 
+## Checking a pack: `ioc lint`
+
+`scan ioc` refuses a pack it cannot fully evaluate, which is right — a partly
+run pack produces a clean scan of a surface nothing looked at. But the refusal
+arrives when you run the scan, which is the wrong moment to learn that the
+pack you hand-edited last night does not load.
+
+```bash
+coldlight ioc lint artex.toml
+coldlight ioc lint artex.toml --expect-sha256 06a40ba4…
+```
+
+It reports how fresh the pack is, how many indicators it can **still vouch
+for** (an expired one is carried and never used), which of the five surfaces
+it covers and which it leaves untouched, and how many of its indicators would
+alert on their own rather than waiting for a second marker.
+
+Two things it will not do.
+
+**It does not reimplement the loader.** It calls `load_pack`, the same
+function `scan ioc` calls, and judges freshness and expiry through the same
+methods — so "lint clean" and "the scanner accepts this" cannot drift apart.
+A separate validator is a second set of rules, and the one that drifts is the
+one that lets something through.
+
+**It does not verify provenance, and says so.** `--expect-sha256` confirms the
+bytes are the ones you checked elsewhere, and exits **2** on a mismatch rather
+than 1 — this is not the file you verified, so nothing has been established
+about it. It cannot tell you a pack is genuine, because nothing in this tool
+knows what genuine would look like.
+
 ## Getting a real pack: `ioc import`
 
 Nobody hand-types a hundred indicators. Published packs ship a STIX 2.1

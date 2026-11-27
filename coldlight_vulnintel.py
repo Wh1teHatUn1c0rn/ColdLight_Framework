@@ -833,11 +833,17 @@ def parse_requirements(text: str,
         line = line.split(";", 1)[0].strip()  # drop environment markers
         match = _REQ_RE.match(line)
         if match:
-            out.append((match.group("name"), match.group("version")))
+            # Normalised for the same reason the lockfile parsers normalise:
+            # OSV answers on the PEP 503 spelling, so `Flask_SQLAlchemy==1.0`
+            # asked for verbatim comes back with no advisories and reads as a
+            # clean package.
+            out.append((_normalise_pypi(match.group("name")),
+                        match.group("version")))
         elif skipped is not None:
             named = _REQ_NAME_RE.match(line)
             if named:
-                skipped.append((named.group(0), NO_PINNED_VERSION))
+                skipped.append((_normalise_pypi(named.group(0)),
+                                NO_PINNED_VERSION))
     return out
 
 
@@ -948,6 +954,502 @@ def parse_cargo_lock(text: str,
     return out
 
 
+def _normalise_pypi(name: str) -> str:
+    """PEP 503 normalisation. OSV keys PyPI on the normalised name.
+
+    `Flask_SQLAlchemy`, `Flask.SQLAlchemy` and `flask-sqlalchemy` are one
+    project to PyPI and three different strings to a dict. OSV answers on the
+    normalised spelling, so a lockfile that writes it any other way would come
+    back with no advisories and read as clean.
+    """
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+# A lockfile entry whose source is not the package index describes something
+# OSV cannot be asked about: a local path, a git revision, a direct URL, a
+# workspace member. It carries a version, but that version is the project's
+# own rather than an index release -- so a lookup would either miss, or match
+# an unrelated release that happens to share the name. The second is worse:
+# it would attach somebody else's advisories to your code.
+#
+# "legacy" is deliberately absent. In poetry.lock that means an alternate
+# index (a company mirror), and the release there is a real PyPI-named
+# version that OSV can answer about.
+_PYPI_OFF_INDEX = frozenset({
+    "editable", "virtual", "directory", "path", "git", "url", "file",
+})
+
+
+def _pypi_toml_packages(text: str, skipped: Skipped | None,
+                        *, off_index) -> list[tuple[str, str]]:
+    """The `[[package]]` shape shared by uv.lock, poetry.lock and pdm.lock.
+
+    They agree on `name` and `version` and disagree only on how a non-index
+    source is spelled, so `off_index` is the one part each format supplies.
+    """
+    import tomllib
+
+    data = tomllib.loads(text)
+    out: list[tuple[str, str]] = []
+    for pkg in data.get("package", []) or []:
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name")
+        if not name:
+            continue
+        version = pkg.get("version")
+        if version and not off_index(pkg):
+            out.append((_normalise_pypi(str(name)), str(version)))
+        elif skipped is not None:
+            skipped.append((_normalise_pypi(str(name)), NO_PINNED_VERSION))
+    return out
+
+
+def parse_uv_lock(text: str,
+                  skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """uv.lock -- `[[package]]` with an inline `source` table.
+
+    uv names the source by key: `registry` for the index, and `editable`,
+    `virtual`, `directory`, `git` or `url` for everything else. A package
+    stating no source at all is an index package.
+
+    The root project appears here too, as `virtual` or `editable`, which is
+    why the source has to be read rather than every entry taken.
+    """
+    def off_index(pkg):
+        source = pkg.get("source")
+        if not isinstance(source, dict):
+            return False
+        return any(key in _PYPI_OFF_INDEX for key in source)
+
+    return _pypi_toml_packages(text, skipped, off_index=off_index)
+
+
+def parse_poetry_lock(text: str,
+                      skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """poetry.lock -- `[[package]]`, with `[package.source]` naming any
+    non-index origin by `type`."""
+    def off_index(pkg):
+        source = pkg.get("source")
+        if not isinstance(source, dict):
+            return False
+        return str(source.get("type", "")).lower() in _PYPI_OFF_INDEX
+
+    return _pypi_toml_packages(text, skipped, off_index=off_index)
+
+
+def parse_pdm_lock(text: str,
+                   skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """pdm.lock -- `[[package]]`, with a non-index origin stated as a
+    top-level `git`, `url` or `path` key on the entry itself."""
+    def off_index(pkg):
+        return any(key in _PYPI_OFF_INDEX for key in pkg)
+
+    return _pypi_toml_packages(text, skipped, off_index=off_index)
+
+
+def parse_pipfile_lock(text: str,
+                       skipped: Skipped | None = None,
+                       ) -> list[tuple[str, str]]:
+    """Pipfile.lock -- the `default` and `develop` sections.
+
+    Versions are written with the operator attached (`"==2.25.1"`), and only
+    `==` is a pin. An entry resolved from git or a URL carries a `ref` and no
+    `version` at all, so the same rule covers it: nothing to look up, and it
+    is reported rather than dropped.
+    """
+    data = json.loads(text)
+    out: list[tuple[str, str]] = []
+    for section in ("default", "develop"):
+        entries = data.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, spec in entries.items():
+            if not name or not isinstance(spec, dict):
+                continue
+            raw = str(spec.get("version", "") or "").strip()
+            version = raw[2:].strip() if raw.startswith("==") else ""
+            if version:
+                out.append((_normalise_pypi(name), version))
+            elif skipped is not None:
+                skipped.append((_normalise_pypi(name), NO_PINNED_VERSION))
+    return out
+
+
+def parse_composer_lock(text: str,
+                        skipped: Skipped | None = None,
+                        ) -> list[tuple[str, str]]:
+    """composer.lock -- the `packages` and `packages-dev` arrays.
+
+    Names are already `vendor/package`, which is what OSV's Packagist
+    ecosystem keys on. Versions are passed through verbatim: `v6.5.0` and
+    `6.5.0` both resolve at OSV (checked -- 14 advisories either way), so
+    rewriting them would add a way to be wrong for no gain.
+
+    A `dev-` version is a branch alias rather than a release. There is no
+    such version to look up, so it is reported instead.
+    """
+    data = json.loads(text)
+    out: list[tuple[str, str]] = []
+    for section in ("packages", "packages-dev"):
+        entries = data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for pkg in entries:
+            if not isinstance(pkg, dict):
+                continue
+            name = str(pkg.get("name", "") or "")
+            version = str(pkg.get("version", "") or "")
+            if not name:
+                continue
+            if version and not version.lower().startswith("dev-"):
+                out.append((name, version))
+            elif skipped is not None:
+                skipped.append((name, NO_PINNED_VERSION))
+    return out
+
+
+def parse_nuget_lock(text: str,
+                     skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """packages.lock.json -- NuGet's resolved lock, keyed by framework.
+
+    `resolved` is the version actually restored; `requested` is the range
+    that was asked for, and looking that up would answer a question nobody
+    has. An entry of type `Project` is a reference to a sibling project in
+    the same solution, not a package on nuget.org, so it is left out
+    entirely rather than reported as unchecked -- there is nothing on the
+    index it could ever have matched.
+    """
+    data = json.loads(text)
+    out: list[tuple[str, str]] = []
+    frameworks = data.get("dependencies")
+    if not isinstance(frameworks, dict):
+        return out
+    for packages in frameworks.values():
+        if not isinstance(packages, dict):
+            continue
+        for name, spec in packages.items():
+            if not name or not isinstance(spec, dict):
+                continue
+            if str(spec.get("type", "")).lower() == "project":
+                continue
+            resolved = str(spec.get("resolved", "") or "")
+            if resolved:
+                out.append((name, resolved))
+            elif skipped is not None:
+                skipped.append((name, NO_PINNED_VERSION))
+    return out
+
+
+def _swift_package_name(url: str) -> str:
+    """OSV's SwiftURL name for a repository URL.
+
+    Checked against the API rather than inferred: `github.com/apple/swift-nio`
+    answers with three advisories, while the same URL with its scheme, or with
+    `.git` on the end, answers with none. An empty advisory list is
+    indistinguishable from a clean package, so the wrong spelling here would
+    have reported every Swift dependency as carrying nothing known.
+    """
+    name = str(url or "").strip()
+    name = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", name)
+    # `git@github.com:apple/swift-nio.git` -- the scp-style form SPM accepts,
+    # and the same step drops any `user@` left over from an https URL.
+    if "@" in name and "/" not in name.split("@", 1)[0]:
+        name = name.split("@", 1)[1].replace(":", "/", 1)
+    if name.lower().endswith(".git"):
+        name = name[:-4]
+    return name.strip("/")
+
+
+def parse_swift_resolved(text: str,
+                         skipped: Skipped | None = None,
+                         ) -> list[tuple[str, str]]:
+    """Package.resolved -- Swift Package Manager, versions 1 through 3.
+
+    Version 1 nests the list under `object.pins` and names the repository
+    `repositoryURL`; 2 and 3 put `pins` at the top level and call it
+    `location`. Both are read, because a project's file version depends on
+    which Xcode last touched it.
+
+    A pin on a branch or a bare revision carries no `version`, so there is no
+    release to ask about and it is reported as such.
+    """
+    data = json.loads(text)
+    pins = data.get("pins")
+    if not isinstance(pins, list):
+        obj = data.get("object")
+        pins = obj.get("pins") if isinstance(obj, dict) else None
+    if not isinstance(pins, list):
+        return []
+
+    out: list[tuple[str, str]] = []
+    for pin in pins:
+        if not isinstance(pin, dict):
+            continue
+        url = pin.get("location") or pin.get("repositoryURL") or ""
+        name = _swift_package_name(url)
+        if not name:
+            # No URL at all: `identity` alone is not what OSV keys on, and
+            # guessing a host would invent the package.
+            if skipped is not None and pin.get("identity"):
+                skipped.append((str(pin["identity"]), NO_PINNED_VERSION))
+            continue
+        state = pin.get("state")
+        version = ""
+        if isinstance(state, dict):
+            version = str(state.get("version", "") or "")
+        if version:
+            out.append((name, version))
+        elif skipped is not None:
+            skipped.append((name, NO_PINNED_VERSION))
+    return out
+
+
+def parse_gradle_lockfile(text: str,
+                          skipped: Skipped | None = None,
+                          ) -> list[tuple[str, str]]:
+    """gradle.lockfile -- one `group:artifact:version=configurations` a line.
+
+    OSV's Maven ecosystem keys on `group:artifact`, which is the first two
+    fields. The trailing `empty=conf1,conf2` line lists configurations that
+    resolved to nothing and names no dependency, so it is not a package and
+    not an unchecked one either.
+    """
+    out: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        spec = line.split("=", 1)[0].strip()
+        parts = spec.split(":")
+        if len(parts) != 3:
+            continue
+        group, artifact, version = (p.strip() for p in parts)
+        if not (group and artifact):
+            continue
+        if version:
+            out.append((f"{group}:{artifact}", version))
+        elif skipped is not None:
+            skipped.append((f"{group}:{artifact}", NO_PINNED_VERSION))
+    return out
+
+
+# A pnpm or yarn key ends in a version only if what follows the separator
+# starts like one. `example@file:../thing` and `app@workspace:.` are local
+# links with no registry release behind them.
+_VERSIONISH = re.compile(r"^\d")
+
+
+def _npm_name_and_version(spec: str) -> tuple[str, str]:
+    """Split `name@version` where the name may itself begin with `@`.
+
+    The split is on the FIRST `@`, or the second when the name is scoped and
+    so starts with one. Not the last: a yarn berry descriptor can carry more
+    `@` in its protocol and range, and
+
+        left-pad@patch:left-pad@1.3.0#./p.patch
+
+    split from the right yields the name `left-pad@patch:left-pad` and the
+    version `1.3.0#./p.patch`, neither of which is a real thing. A version
+    never contains `@`, so the first one is always the separator.
+    """
+    spec = spec.strip().strip('"').strip("'")
+    at = spec.find("@", 1 if spec.startswith("@") else 0)
+    if at <= 0:
+        return spec, ""
+    return spec[:at], spec[at + 1:]
+
+
+def parse_pnpm_lock(text: str,
+                    skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """pnpm-lock.yaml -- the keys of the `packages:` block.
+
+    Read line-wise rather than with a YAML parser, because the runtime is
+    stdlib-only and pyyaml at runtime would be this project's first
+    dependency. Only the `packages:` keys are needed, and across every
+    lockfile version pnpm has shipped they are one indented line each:
+
+        /react/17.0.2:                     lockfileVersion 5
+        /react@17.0.2:                     lockfileVersion 6
+        react@18.2.0:                      lockfileVersion 9
+        /react-dom@18.2.0(react@18.2.0):   peer suffix, v6
+        /react-dom/18.2.0_react@17.0.2:    peer suffix, v5
+
+    The peer suffix identifies a build of the same release, not a different
+    version, so it is cut. A key whose version does not start with a digit is
+    a `file:`, `link:` or `workspace:` reference with no registry release
+    behind it, and is reported rather than guessed at.
+
+    The limitation worth knowing: this reads the one block it understands. A
+    future lockfile layout would yield nothing here, and the caller reports a
+    manifest that yielded nothing as unread rather than as empty.
+    """
+    out: list[tuple[str, str]] = []
+    in_packages = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        stripped = raw.strip()
+        if not raw[:1].isspace():
+            in_packages = stripped.rstrip(":") == "packages"
+            continue
+        if not in_packages or not stripped.endswith(":"):
+            continue
+        key = stripped[:-1].strip().strip("'").strip('"')
+        if not key:
+            continue
+        # Peer-dependency suffixes: `(react@18.2.0)` in v6+, `_react@17.0.2`
+        # in v5. Both name a build of one release.
+        key = key.split("(", 1)[0]
+        if "_" in key and "/" in key:
+            key = key.split("_", 1)[0]
+        if key.startswith("/"):
+            key = key[1:]
+            # v5 spelled the separator as a slash: `@scope/name/1.0.0`.
+            if "@" not in key[1:]:
+                head, _, version = key.rpartition("/")
+                if head and _VERSIONISH.match(version):
+                    out.append((head, version))
+                    continue
+        name, version = _npm_name_and_version(key)
+        if name and version and _VERSIONISH.match(version):
+            out.append((name, version))
+        elif name and skipped is not None:
+            skipped.append((name, NO_PINNED_VERSION))
+    return out
+
+
+def parse_yarn_lock(text: str,
+                    skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """yarn.lock -- classic (v1) and berry (v2+).
+
+    Both are entry blocks: an unindented header naming one or more specs,
+    then indented fields. Only `version` is needed, and the two spell it
+    `version "7.12.11"` and `version: 7.12.11`.
+
+    Berry specs carry a protocol -- `@babel/core@npm:^7.0.0`. Anything other
+    than `npm:` is a workspace, patch, file or portal reference with no
+    registry release, so it is reported rather than looked up. A patched
+    package is deliberately among those: its resolved version is the upstream
+    one, but what is installed is not that release, and attaching upstream
+    advisories to patched code would be a claim about code nobody read.
+    """
+    out: list[tuple[str, str]] = []
+    name = ""
+    local = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[:1].isspace():
+            header = raw.strip().rstrip(":")
+            first = header.split(",")[0].strip().strip('"').strip("'")
+            name, spec = _npm_name_and_version(first)
+            # Berry protocols. `npm:` is the registry; the rest are local.
+            local = bool(spec) and ":" in spec and not spec.startswith("npm:")
+            continue
+        if not name:
+            continue
+        field = raw.strip()
+        if not (field.startswith("version ") or field.startswith("version:")):
+            continue
+        version = field.split(":", 1)[1] if field.startswith("version:") \
+            else field[len("version "):]
+        version = version.strip().strip('"').strip("'")
+        if version and not local:
+            out.append((name, version))
+        elif skipped is not None:
+            skipped.append((name, NO_PINNED_VERSION))
+        name = ""
+    return out
+
+
+def parse_pom_xml(text: str,
+                  skipped: Skipped | None = None) -> list[tuple[str, str]]:
+    """pom.xml -- `<dependencies>`, excluding `<dependencyManagement>`.
+
+    REFUSES A DOCUMENT CARRYING A DOCTYPE, which is what stands in for
+    defusedxml here. defusedxml is the right answer and cannot be used: it is
+    a third-party package, and a stdlib-only runtime is worth more than this
+    parser. So the attack surface is removed instead of hardened against.
+
+    Every entity attack on `xml.etree` -- billion laughs, quadratic blowup,
+    and XXE if it resolved external entities, which it does not -- needs
+    `<!ENTITY>` declarations, and those can only appear inside a DOCTYPE. No
+    DOCTYPE, no entities to expand. The file comes out of a repository
+    somebody else wrote, and a scanner that can be hung by a file it was
+    pointed at is a scanner that will be pointed at that file.
+
+    Nesting depth is capped for the same reason: the walk below is recursive,
+    and a few thousand nested elements would otherwise raise RecursionError
+    from inside the scan.
+
+    `<dependencyManagement>` is skipped because it declares versions for
+    dependencies that may never be used. Counting those would invent
+    dependencies; so the version a managed dependency actually resolves to is
+    simply not in this file, and it is reported as unpinned.
+
+    That is the common case rather than the exception -- a module inheriting
+    from a Spring Boot parent states almost no versions of its own -- and
+    reporting those as NOT CHECKED is the honest reading. The alternative is
+    resolving the parent, which means fetching POMs from a repository, and a
+    read-only scanner does not reach out to build a dependency graph.
+    """
+    import xml.etree.ElementTree as ET
+
+    if "<!DOCTYPE" in text:
+        raise VulnIntelError(
+            "pom.xml carries a DOCTYPE and was not parsed: entity expansion "
+            "in a file from the tree under assessment could hang the scan, "
+            "and this tool has no hardened XML parser available")
+
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise VulnIntelError(f"pom.xml is not well-formed XML: {exc}") from exc
+
+    def tag(element) -> str:
+        return element.tag.rsplit("}", 1)[-1]
+
+    def child(element, name) -> str:
+        for sub in element:
+            if tag(sub) == name:
+                return (sub.text or "").strip()
+        return ""
+
+    out: list[tuple[str, str]] = []
+
+    def walk(element, managed: bool, depth: int = 0) -> None:
+        # A pom is a handful of levels deep. The cap exists so a file built
+        # to be deep cannot turn this recursion into a RecursionError.
+        if depth > 40:
+            return
+        for sub in element:
+            name = tag(sub)
+            if name == "dependencyManagement":
+                walk(sub, True, depth + 1)
+                continue
+            if name == "dependency":
+                group = child(sub, "groupId")
+                artifact = child(sub, "artifactId")
+                version = child(sub, "version")
+                if not (group and artifact):
+                    continue
+                coordinate = f"{group}:{artifact}"
+                # A ${property} is not a version, and resolving it can need
+                # the parent POM as well as this file's own properties.
+                unresolved = (not version) or version.startswith("${")
+                if managed or unresolved:
+                    if skipped is not None:
+                        skipped.append((coordinate, NO_PINNED_VERSION))
+                else:
+                    out.append((coordinate, version))
+                continue
+            walk(sub, managed, depth + 1)
+
+    walk(root, False)
+    return out
+
+
 # OSV's ecosystem identifiers, spelled as the API expects them, verified
 # against the OSV schema's own ecosystem table. A name is easy to get subtly
 # wrong -- "NPM", "PyPi", "Swift" -- and OSV validates this string, returning
@@ -974,6 +1476,55 @@ MANIFESTS: dict[str, tuple[str, object, int]] = {
     "package.json": ("npm", parse_package_json, 1),
     "go.mod": ("Go", parse_go_mod, 2),
     "Cargo.lock": ("crates.io", parse_cargo_lock, 2),
+    # One per ecosystem, so no precedence contest: each is the only file of
+    # its kind its tool writes.
+    "composer.lock": ("Packagist", parse_composer_lock, 2),
+    "packages.lock.json": ("NuGet", parse_nuget_lock, 2),
+    "Package.resolved": ("SwiftURL", parse_swift_resolved, 2),
+    "gradle.lockfile": ("Maven", parse_gradle_lockfile, 2),
+    # pom.xml sits BELOW gradle.lockfile, the one place a precedence between
+    # two Maven files is genuinely meaningful: the lockfile states resolved
+    # versions, while a pom inherits most of its own from a parent that is
+    # not in the file.
+    "pom.xml": ("Maven", parse_pom_xml, 1),
+    #
+    # npm, continued -- and unlike the Python lockfiles these have to be in
+    # this table. Outside it they would not supersede package.json, so a
+    # repository with a lockfile and a package.json would have every pinned
+    # dependency checked from the lockfile AND reported as unchecked from
+    # package.json's ranges: a PARTIAL row for a fully read tree.
+    #
+    # Above package-lock.json on a real asymmetry. yarn.lock and
+    # pnpm-lock.yaml exist only because someone ran yarn or pnpm, while
+    # package-lock.json also appears as a side effect of one accidental
+    # `npm install` in a project that does not use npm. The tool-specific
+    # file is the stronger statement about which tool resolves this tree.
+    #
+    # Between yarn and pnpm there is no such asymmetry; a repository
+    # carrying both is a configuration error either way, and whichever is
+    # read resolves the whole tree rather than part of it. `result.manifests`
+    # names the file that was read, so the choice is visible in the report.
+    "pnpm-lock.yaml": ("npm", parse_pnpm_lock, 4),
+    "yarn.lock": ("npm", parse_yarn_lock, 5),
+}
+
+
+# Python lockfiles, recognised by `_manifest_for` and deliberately NOT in
+# MANIFESTS. They are four tools' answers to the same question, and no one of
+# them resolves the tree more precisely than another -- which is the only
+# thing the precedence column is allowed to express. Ranking them would
+# silently drop whichever lost, and during a migration that is as likely to
+# be the authoritative file as the stale one.
+#
+# Out of that table they never contend, so a folder holding two is read
+# twice; `scan_components` de-duplicates on (ecosystem, name, version), so an
+# overlapping pin counts once and a pin they disagree about is checked at
+# both versions -- both of which are genuinely declared in the tree.
+PYPI_LOCKFILES: dict[str, object] = {
+    "uv.lock": parse_uv_lock,
+    "poetry.lock": parse_poetry_lock,
+    "pdm.lock": parse_pdm_lock,
+    "Pipfile.lock": parse_pipfile_lock,
 }
 
 
@@ -991,21 +1542,10 @@ MANIFESTS: dict[str, tuple[str, object, int]] = {
 # it holds checksums for the go.mod that was read, not an inventory of its
 # own.
 UNPARSED_MANIFESTS: dict[str, str] = {
-    "yarn.lock": "npm",
-    "pnpm-lock.yaml": "npm",
     "bun.lockb": "npm",
-    "poetry.lock": "PyPI",
-    "Pipfile.lock": "PyPI",
-    "uv.lock": "PyPI",
-    "pdm.lock": "PyPI",
     "Gemfile.lock": "RubyGems",
-    "composer.lock": "Packagist",
-    "pom.xml": "Maven",
-    "gradle.lockfile": "Maven",
-    "packages.lock.json": "NuGet",
     "mix.lock": "Hex",
     "pubspec.lock": "Pub",
-    "Package.resolved": "SwiftURL",
 }
 
 
@@ -1091,6 +1631,12 @@ def _superseded(names) -> set[str]:
     npm's: two requirements files are ADDITIVE, not alternatives, and
     dropping one would lose real dependencies rather than duplicate ones.
 
+    PYPI_LOCKFILES is outside it for a third reason. Those four ARE
+    alternatives, but nothing ranks them: uv.lock does not resolve the tree
+    more precisely than poetry.lock, so neither can supersede the other, and
+    a silent drop would be a coin toss over which file was authoritative.
+    Both are read instead, and scan_components de-duplicates the overlap.
+
     A superseded file is dropped silently and is NOT reported as unread. It
     was not skipped for want of a parser; a file resolving the same tree
     more precisely was read in its place. A NOT READ line for it would spend
@@ -1114,6 +1660,8 @@ def _manifest_for(path: Path) -> tuple[str, object] | None:
     if name in MANIFESTS:
         eco, parser, _ = MANIFESTS[name]
         return eco, parser
+    if name in PYPI_LOCKFILES:
+        return "PyPI", PYPI_LOCKFILES[name]
     if name == "requirements.txt" or (
         name.startswith("requirements") and name.endswith(".txt")
     ):

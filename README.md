@@ -58,6 +58,7 @@ engagement.
 | **One-command assessment** | `assess`, `doctor` | [docs/assess.md](docs/assess.md) |
 | **Coverage ledger** | `assurance` | [docs/assurance.md](docs/assurance.md) |
 | **Signed, verifiable results** | `attest` | [docs/attestation.md](docs/attestation.md) |
+| **SARIF for GitHub code scanning** | `scan … --sarif` | [docs/ci-integration.md](docs/ci-integration.md) |
 | **The client deliverable** | `engagement` | [docs/reporting.md](docs/reporting.md) |
 
 Everything above is read-only — files, manifests, public advisory databases and
@@ -123,7 +124,7 @@ Need to assess a jump box with no pip and no network? Build one file that
 carries everything:
 
 ```bash
-python build_bundle.py --verify   # -> dist/coldlight-standalone.py (468 KiB)
+python build_bundle.py --verify   # -> dist/coldlight-standalone.py (502 KiB)
 ```
 
 See [docs/building.md](docs/building.md).
@@ -132,7 +133,7 @@ See [docs/building.md](docs/building.md).
 
 ## Command reference
 
-25 top-level commands, 39 including subcommands. `--help` works at every level.
+25 top-level commands, 40 including subcommands. `--help` works at every level.
 
 | Command | What it does |
 |---|---|
@@ -148,6 +149,7 @@ See [docs/building.md](docs/building.md).
 | `scan history` | Secrets committed to git history, including ones later deleted |
 | `scan ai` | AI/ML security: unsafe model loads, prompt-injection sinks, agent permissions |
 | `scan ioc` | Known-tool markers on disk, from an indicator pack |
+| `ioc lint` | Check a pack loads and what it would cover, before an engagement rather than during one |
 | `ioc import` | Turn a published STIX 2.1 bundle into a pack this scanner can evaluate |
 | `web audit` | Response headers, cookie flags, TLS versions, the certificate, redirects, security.txt, subdomains in Certificate Transparency |
 | `mail audit` | SPF / DKIM / DMARC / MTA-STS / TLS-RPT / DNSSEC over DNS-over-HTTPS |
@@ -193,7 +195,7 @@ until a human records an outcome per hit. A tool that graded its own homework
 would be the most flattering and least useful kind.
 
 The [assurance ledger](docs/assurance.md) is where this becomes an artifact:
-alongside the findings it prints the ten classes ColdLight can examine — marked
+alongside the findings it prints the eleven classes ColdLight can examine — marked
 assessed, partial or not assessed — and the seven that are outside this tool
 entirely (network and host infrastructure, web application logic and
 authorisation, cloud configuration and IAM, identity and privilege, wireless,
@@ -224,6 +226,12 @@ runs only against a declared, signed-off, time-bounded
 target list, or an unlisted host are all refused: "I forgot to configure it"
 must never mean the same thing as "everything is permitted".
 
+The ledger can also record assessments **somebody else** performed, so it describes
+the engagement rather than this tool's slice of it. Those rows read `ELSEWHERE`,
+name the assessor, and state plainly that ColdLight has not seen the report —
+and they can never change the verdict of a scan ColdLight ran itself. See
+[docs/assurance.md](docs/assurance.md).
+
 If an engagement needs the right-hand column, that is a different, separately
 scoped and separately authorized effort with purpose-built tooling — not this
 kit. The full policy is in [SECURITY.md](SECURITY.md).
@@ -236,7 +244,7 @@ kit. The full policy is in [SECURITY.md](SECURITY.md).
 |---|---|
 | [`coldlight.py`](coldlight.py) | The CLI. Every command above dispatches from here |
 | [`coldlight_gui.py`](coldlight_gui.py) | The console ([docs/console.md](docs/console.md)) |
-| [`coldlight_assess.py`](coldlight_assess.py) | The orchestrator: ten stages, honest failures ([docs/assess.md](docs/assess.md)) |
+| [`coldlight_assess.py`](coldlight_assess.py) | The orchestrator: eleven stages, honest failures ([docs/assess.md](docs/assess.md)) |
 | [`coldlight_assurance.py`](coldlight_assurance.py) | The coverage ledger ([docs/assurance.md](docs/assurance.md)) |
 | [`coldlight_engagement.py`](coldlight_engagement.py) | The deliverable ([docs/reporting.md](docs/reporting.md)) |
 | [`coldlight_attest.py`](coldlight_attest.py) | In-toto attestation and tamper detection ([docs/attestation.md](docs/attestation.md)) |
@@ -248,13 +256,15 @@ kit. The full policy is in [SECURITY.md](SECURITY.md).
 | [`coldlight_detect.py`](coldlight_detect.py) | Purple-team layer ([docs/purple-team.md](docs/purple-team.md)) |
 | [`coldlight_vex.py`](coldlight_vex.py) | VEX triage and emitters ([docs/vex.md](docs/vex.md)) |
 | [`coldlight_baseline.py`](coldlight_baseline.py) | Stable fingerprints, so a gate reports only what is new |
+| [`coldlight_sarif.py`](coldlight_sarif.py) | SARIF 2.1.0 output, carrying the coverage statement SARIF has no field for ([docs/ci-integration.md](docs/ci-integration.md)) |
+| [`action.yml`](action.yml) | A composite GitHub Action: scan, then publish to code scanning |
 | [`coldlight_trust.py`](coldlight_trust.py) | The one TLS trust store every network call shares |
 | [`coldlight_doctor.py`](coldlight_doctor.py) | Preflight ([docs/assess.md](docs/assess.md#preflight-coldlight-doctor)) |
 | `coldlight_awareness.py` · `coldlight_config.py` · `coldlight_collector.py` · `coldlight_report.py` · `coldlight_safelist.py` · `coldlight_qr.py` · `coldlight_sign.py` | The awareness campaign: payload, config, collector, storage, opt-out safe-list, QR posters, signing ([docs/awareness.md](docs/awareness.md)) |
 | `campaign.toml` · `awareness_message.html` | Campaign config you edit, and the training page template |
 | `examples/ioc/` | A worked indicator pack and STIX bundle, with invented markers |
 | `build_bundle.py` · `build_gui.py` | Build the single file and the console exe ([docs/building.md](docs/building.md)) |
-| `tests/` | 2,154 tests across 32 files. No network required |
+| `tests/` | 2,305 tests across 33 files. No network required |
 | `.coldlight/baseline.json` | The accepted finding backlog. Committed on purpose, so it can be reviewed |
 | `.gitignore` | Excludes campaign results, which contain PII, and signing material. **Keeps** `.coldlight/baseline.json` |
 | `.gitattributes` | Enforces LF line endings, so a Windows checkout does not change every file |
@@ -268,7 +278,7 @@ pip install ".[dev]"
 pytest
 ```
 
-**2,154 tests, no network access required** — every upstream HTTP call is
+**2,305 tests, no network access required** — every upstream HTTP call is
 stubbed, so the suite is deterministic offline. On a machine without GnuPG one
 signing test skips; everything else runs.
 
@@ -290,7 +300,7 @@ More on what the suite deliberately proves, and the mutation probes behind it:
 |---|---|
 | [docs/install.md](docs/install.md) | Installing, the stdlib-only guarantee, and the two commands that need a checkout |
 | [docs/console.md](docs/console.md) | The window, its wording, and freezing it into an exe |
-| [docs/assess.md](docs/assess.md) | `doctor` and `assess`: one command, ten stages, honest exit codes |
+| [docs/assess.md](docs/assess.md) | `doctor` and `assess`: one command, eleven stages, honest exit codes |
 | [docs/assurance.md](docs/assurance.md) | The coverage ledger and the four rules that keep it honest |
 | [docs/attestation.md](docs/attestation.md) | Signing a report to its inputs and its scope |
 | [docs/scanning.md](docs/scanning.md) | `scan deps` / `sbom` / `code` / `history` / `ai`, severity provenance, baselines |

@@ -704,6 +704,39 @@ def check_pyinstaller() -> Check:
                "awareness payload")
 
 
+def check_tkinter() -> Check:
+    """Can `coldlight gui` open a window at all?
+
+    Imports rather than calling find_spec, and the difference is the whole
+    point of the check. On the Linux distributions that package tkinter
+    separately -- Debian, Ubuntu, Fedora -- the Python half ships with the
+    stdlib and only the `_tkinter` C extension is missing, so find_spec finds
+    a module that cannot be imported. A check written that way would report a
+    healthy machine on precisely the box where the console fails.
+
+    It deliberately does NOT try to create a window. Importing tkinter works
+    headless; only `Tk()` needs a display, and a preflight that can block on
+    an X connection costs more than the command it precedes. So this answers
+    "is tkinter installed", and says in its own detail that a display is a
+    separate question.
+    """
+    try:
+        import tkinter  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 - ImportError, and more on Linux
+        return Check(
+            name="tkinter (the console)", group=GROUP_TOOLS,
+            status=STATUS_MISSING,
+            detail=f"tkinter will not import: {exc}",
+            affects=("gui",),
+            remedy="install your distribution's tkinter package "
+                   "(apt install python3-tk, dnf install python3-tkinter). "
+                   "It ships with CPython on Windows and macOS. Every other "
+                   "command works without it")
+    return Check(
+        name="tkinter (the console)", group=GROUP_TOOLS, status=STATUS_OK,
+        detail="imports -- whether a display is available is not checked here")
+
+
 def check_qrcode() -> Check:
     return check_module(
         "qrcode", label="qrcode",
@@ -783,6 +816,12 @@ STAGE_NEEDS: dict[str, tuple[str, ...]] = {
     # external dependency" instead of silently missing from the preflight.
     "indicators": (),
     "email posture": ("DNS-over-HTTPS",),
+    # NVD is the one dependency a preflight can honestly check. The
+    # site itself and the Certificate Transparency log are deliberately
+    # not probed here: every doctor probe sends a fixed payload, and
+    # reaching the target would leak the engagement scope to a third
+    # party before the assessment started.
+    "web surface": ("NVD (CVE records)",),
     "awareness": ("sqlite3",),
     "detection artifacts": (),
 }
@@ -841,6 +880,7 @@ def local_checks() -> list[Check]:
         check_signtool(),
         check_pyinstaller(),
         check_qrcode(),
+        check_tkinter(),
         check_cache_dir(),
     ]
 

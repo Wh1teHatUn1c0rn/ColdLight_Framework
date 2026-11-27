@@ -136,8 +136,38 @@ python coldlight.py scan deps . --fail-on high          # exit 1 if anything >= 
 python coldlight.py scan deps . --enrich                # fill in CVSS/CWE from NVD (slower)
 ```
 
-Understands `requirements*.txt`, `npm-shrinkwrap.json`,
-`package-lock.json`, `package.json`, `go.mod` and `Cargo.lock`; skips vendored
+Understands **sixteen lockfile formats** plus `requirements*.txt`:
+
+| Ecosystem | Read |
+| --- | --- |
+| Python | `requirements*.txt`, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock` |
+| npm | `npm-shrinkwrap.json`, `package-lock.json`, `package.json`, `yarn.lock` (v1 and berry), `pnpm-lock.yaml` (v5 to v9) |
+| Maven | `gradle.lockfile`, `pom.xml` |
+| Other | `go.mod`, `Cargo.lock`, `composer.lock`, `packages.lock.json` (NuGet), `Package.resolved` (Swift) |
+
+Four formats still have no parser and are reported **NOT READ**:
+`Gemfile.lock`, `bun.lockb`, `mix.lock`, `pubspec.lock`.
+
+Two things those parsers are careful about, because getting either wrong
+produces a false clean rather than an error. **PyPI names are PEP 503
+normalised** — OSV answers on the normalised spelling, so a lockfile writing
+`Flask_SQLAlchemy` asked for verbatim comes back with no advisories and reads
+as a clean package. And **every ecosystem's name format was checked against
+the live API** rather than inferred: OSV's `SwiftURL` keys on
+`github.com/apple/swift-nio`, while the same URL with its scheme, or with
+`.git` on the end, returns nothing at all.
+
+`pom.xml` is read with two limits stated plainly. A document carrying a
+`DOCTYPE` is **refused** — that stands in for defusedxml, which is a
+third-party package and so unavailable, and every entity attack on
+`xml.etree` needs `<!ENTITY>`, which lives only inside a DOCTYPE. And a
+version that comes from a parent POM, a `<dependencyManagement>` block or a
+`${property}` is reported as **NOT CHECKED**, because resolving it would mean
+fetching POMs from a repository. For a module inheriting from a Spring Boot
+parent that is most of them, which is the honest reading rather than an edge
+case.
+
+It skips vendored
 trees (`node_modules`, `.venv`, …) and de-dupes the same package across
 manifests. Where a folder holds more than one npm spelling, the one npm itself
 prefers wins — shrinkwrap, then `package-lock.json`, then `package.json` — so
@@ -319,6 +349,11 @@ is a fixed constant and all values are bound parameters).
 
 It's a fast pattern-based first pass, not a replacement for semgrep or CodeQL —
 confirm findings in context and pair it with a full SAST engine for depth.
+
+Every scan on this page also writes **SARIF 2.1.0** with `--sarif`, for
+GitHub code scanning and any other SARIF viewer — carrying the coverage
+statement the format has no field for. See
+[ci-integration.md](ci-integration.md).
 
 ## Secrets in git history
 

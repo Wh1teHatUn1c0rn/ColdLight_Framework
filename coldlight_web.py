@@ -678,10 +678,20 @@ def severity_counts(findings: list[WebFinding]) -> dict[str, int]:
 
 
 def meets_threshold(findings: list[WebFinding], threshold: str) -> bool:
+    """Does any finding reach `threshold`? Used by --fail-on.
+
+    Both sides are upper-cased before comparison. Every WebFinding this module
+    builds already carries an uppercase severity, but that is a convention
+    rather than a guarantee, and an unrecognised severity scores 0 -- so one
+    written "high" by a later rule would sit in the report at HIGH and never
+    trip the gate. A gate that silently does not fire is the worst failure
+    available here: the build goes green and nothing says why.
+    """
     floor = SEVERITY_ORDER.get((threshold or "").upper())
     if floor is None:
         return False
-    return any(SEVERITY_ORDER.get(f.severity, 0) >= floor for f in findings)
+    return any(SEVERITY_ORDER.get((f.severity or "").upper(), 0) >= floor
+               for f in findings)
 
 
 def text_report(audit: WebAudit, *, verbose: bool = False) -> str:

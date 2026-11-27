@@ -148,10 +148,12 @@ def test_lockfile_wins_over_package_json(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_a_file_no_parser_covers_is_reported_not_dropped(tmp_path):
-    (tmp_path / "yarn.lock").write_text("# yarn lockfile v1\n")
+    # bun.lockb: still unparsed, and still npm, which is what this
+    # test needs. yarn.lock is read now.
+    (tmp_path / "bun.lockb").write_bytes(b"\x00bun\x00")
     scan = vi.discover_manifests(tmp_path)
     assert scan.found == []
-    assert [(p.name, eco) for p, eco in scan.not_read] == [("yarn.lock", "npm")]
+    assert [(p.name, eco) for p, eco in scan.not_read] == [("bun.lockb", "npm")]
 
 
 def test_an_unread_file_is_reported_beside_a_readable_one(tmp_path):
@@ -166,22 +168,23 @@ def test_an_unread_file_is_reported_beside_a_readable_one(tmp_path):
     asserting something about data the scanner can no longer produce."""
     (tmp_path / "package.json").write_text(
         json.dumps({"dependencies": {"a": "1.0.0"}}))
-    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (tmp_path / "bun.lockb").write_bytes(b"\x00bun\x00")
     scan = vi.discover_manifests(tmp_path)
     assert [p.name for p, _e, _pa in scan.found] == ["package.json"]
-    assert [p.name for p, _e in scan.not_read] == ["pnpm-lock.yaml"]
+    assert [p.name for p, _e in scan.not_read] == ["bun.lockb"]
 
 
 def test_a_tree_of_only_unreadable_files_is_not_an_empty_scan(tmp_path):
     """No readable manifest, so the scan returns early -- but it has to carry
     the unread file out with it, or an unscannable repository reads exactly
     like a clean one."""
-    (tmp_path / "poetry.lock").write_text("[[package]]\n")
+    # Gemfile.lock: one of the four formats still without a parser.
+    (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n")
     result = vi.scan_dependencies(tmp_path)  # no network: nothing to look up
     assert result.packages_checked == 0
     assert result.manifests == []
     assert [Path(p).name for p, _e in result.manifests_not_read] == [
-        "poetry.lock"]
+        "Gemfile.lock"]
 
 
 def test_a_file_that_is_not_a_dependency_file_is_not_reported(tmp_path):
@@ -349,10 +352,10 @@ def test_the_same_unpinned_package_twice_counts_once(tmp_path):
 
 
 def test_the_report_says_which_files_were_not_read(tmp_path):
-    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: 6.0\n")
+    (tmp_path / "mix.lock").write_text("%{}\n")
     out = vi.text_report(vi.scan_dependencies(tmp_path))
     assert "NOT READ" in out
-    assert "pnpm-lock.yaml" in out
+    assert "mix.lock" in out
     assert "UNKNOWN, not clean" in out
 
 
@@ -371,10 +374,10 @@ def test_nothing_found_is_still_said_when_nothing_was_found(tmp_path):
 
 
 def test_the_json_report_carries_the_unread_files(tmp_path):
-    (tmp_path / "uv.lock").write_text("version = 1\n")
+    (tmp_path / "bun.lockb").write_bytes(b"\x00bun\x00")
     payload = vi.json_report(vi.scan_dependencies(tmp_path))
     assert payload["manifests_not_read"] == [
-        {"path": str(tmp_path / "uv.lock"), "ecosystem": "PyPI"}]
+        {"path": str(tmp_path / "bun.lockb"), "ecosystem": "npm"}]
 
 
 def test_an_unpinned_component_is_not_folded_into_the_file_count(tmp_path):
@@ -382,7 +385,7 @@ def test_an_unpinned_component_is_not_folded_into_the_file_count(tmp_path):
     component would make "N of M components" false in a new way."""
     (tmp_path / "package.json").write_text(
         json.dumps({"dependencies": {"react": "^18"}}))
-    (tmp_path / "yarn.lock").write_text("# yarn\n")
+    (tmp_path / "bun.lockb").write_bytes(b"\x00bun\x00")
     result = vi.scan_dependencies(tmp_path)
     assert result.not_checked == 1               # the component
     assert len(result.manifests_not_read) == 1   # the file, counted apart
@@ -1260,12 +1263,15 @@ def test_requirements_files_are_additive_not_alternatives():
 
 
 def test_a_file_the_table_does_not_know_is_never_superseded():
-    """A yarn project gets its package.json read for direct dependencies AND
-    its yarn.lock reported unread. Suppressing the readable file because an
+    """A bun project gets its package.json read for direct dependencies AND
+    its bun.lockb reported unread. Suppressing the readable file because an
     unreadable one outranks it in principle would lose the only dependency
-    data available."""
-    assert vi._superseded(["yarn.lock", "package.json"]) == {
-        "yarn.lock", "package.json"}
+    data available.
+
+    bun.lockb rather than yarn.lock, which is parsed now and does supersede
+    a package.json -- correctly, since it resolves the same tree."""
+    assert vi._superseded(["bun.lockb", "package.json"]) == {
+        "bun.lockb", "package.json"}
 
 
 def test_no_two_manifests_in_one_ecosystem_share_a_precedence():
@@ -1365,3 +1371,609 @@ def test_a_shrinkwrap_named_directly_is_read(tmp_path):
     scan = vi.discover_manifests(path)
     assert [p.name for p, _e, _pa in scan.found] == ["npm-shrinkwrap.json"]
     assert scan.not_read == []
+
+
+# ---------------------------------------------------------------------------
+# The Python lockfiles
+#
+# ColdLight is a Python tool whose dependency scan could not read a modern
+# Python project: a repository managed by uv or Poetry got a NOT READ line and
+# a PARTIAL coverage row. These four are the formats that ecosystem actually
+# uses, and the point of parsing them is the denominator, not the findings.
+# ---------------------------------------------------------------------------
+
+UV_LOCK = """
+version = 1
+
+[[package]]
+name = "anyio"
+version = "4.3.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "Flask_SQLAlchemy"
+version = "3.1.1"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "myproject"
+version = "0.1.0"
+source = { virtual = "." }
+
+[[package]]
+name = "forked-lib"
+version = "2.0.0"
+source = { git = "https://example.invalid/x.git?rev=abc" }
+
+[[package]]
+name = "no-version-here"
+"""
+
+POETRY_LOCK = """
+[[package]]
+name = "certifi"
+version = "2024.2.2"
+optional = false
+
+[[package]]
+name = "from-our-mirror"
+version = "1.4.0"
+
+[package.source]
+type = "legacy"
+url = "https://pypi.internal.invalid/simple"
+
+[[package]]
+name = "vendored"
+version = "9.9.9"
+
+[package.source]
+type = "git"
+url = "https://example.invalid/v.git"
+"""
+
+
+def test_uv_lock_reads_index_packages_and_normalises_their_names():
+    got = vi.parse_uv_lock(UV_LOCK)
+    assert ("anyio", "4.3.0") in got
+    # PEP 503: OSV answers on the normalised spelling, so a lockfile writing
+    # `Flask_SQLAlchemy` must not be asked about verbatim.
+    assert ("flask-sqlalchemy", "3.1.1") in got
+    assert [n for n, _v in got] == ["anyio", "flask-sqlalchemy"]
+
+
+def test_uv_lock_does_not_look_up_the_project_itself():
+    """uv lists the root project as `virtual` or `editable`. Its version is a
+    local one, and asking PyPI about it would either miss or match somebody
+    else's release of the same name."""
+    collected = []
+    got = vi.parse_uv_lock(UV_LOCK, collected)
+    assert "myproject" not in [n for n, _v in got]
+    assert ("myproject", vi.NO_PINNED_VERSION) in collected
+
+
+def test_uv_lock_reports_a_git_dependency_rather_than_guessing():
+    collected = []
+    got = vi.parse_uv_lock(UV_LOCK, collected)
+    assert "forked-lib" not in [n for n, _v in got]
+    assert ("forked-lib", vi.NO_PINNED_VERSION) in collected
+    # And an entry with no version at all is reported the same way.
+    assert ("no-version-here", vi.NO_PINNED_VERSION) in collected
+
+
+def test_poetry_lock_reads_packages_and_keeps_an_alternate_index():
+    """`type = "legacy"` is a company mirror, not a local source: the release
+    on it is a real PyPI-named version OSV can answer about. Treating it as
+    off-index would drop every dependency of a company that runs a mirror."""
+    got = vi.parse_poetry_lock(POETRY_LOCK)
+    assert ("certifi", "2024.2.2") in got
+    assert ("from-our-mirror", "1.4.0") in got
+
+
+def test_poetry_lock_skips_a_git_source():
+    collected = []
+    got = vi.parse_poetry_lock(POETRY_LOCK, collected)
+    assert "vendored" not in [n for n, _v in got]
+    assert ("vendored", vi.NO_PINNED_VERSION) in collected
+
+
+def test_pdm_lock_reads_packages_and_skips_a_vcs_entry():
+    text = """
+[[package]]
+name = "anyio"
+version = "4.3.0"
+
+[[package]]
+name = "from-git"
+version = "1.0.0"
+git = "https://example.invalid/g.git"
+revision = "deadbeef"
+"""
+    collected = []
+    got = vi.parse_pdm_lock(text, collected)
+    assert got == [("anyio", "4.3.0")]
+    assert ("from-git", vi.NO_PINNED_VERSION) in collected
+
+
+def test_pipfile_lock_strips_the_operator_and_reads_both_sections():
+    text = """{
+      "_meta": {"hash": {"sha256": "x"}},
+      "default":  {"Requests": {"version": "==2.25.1"}},
+      "develop":  {"pytest":   {"version": "==7.0.0"}}
+    }"""
+    got = vi.parse_pipfile_lock(text)
+    assert ("requests", "2.25.1") in got
+    assert ("pytest", "7.0.0") in got
+
+
+def test_pipfile_lock_reports_an_entry_with_no_pin():
+    """A git entry carries a `ref` and no version, and a range is not a pin.
+    Both are nothing to look up, and silence would read as clean."""
+    text = """{
+      "default": {
+        "fromgit": {"git": "https://example.invalid/g.git", "ref": "abc"},
+        "ranged":  {"version": ">=2.0"}
+      }
+    }"""
+    collected = []
+    got = vi.parse_pipfile_lock(text, collected)
+    assert got == []
+    assert sorted(n for n, _r in collected) == ["fromgit", "ranged"]
+    assert {r for _n, r in collected} == {vi.NO_PINNED_VERSION}
+
+
+def test_requirements_names_are_normalised_too():
+    """The two PyPI readers must agree about names. One normalising and the
+    other not would make the same dependency look like two packages, and one
+    of them like a package with no advisories."""
+    assert vi.parse_requirements("Flask_SQLAlchemy==3.1.1\n") == [
+        ("flask-sqlalchemy", "3.1.1")]
+    skipped = []
+    vi.parse_requirements("Flask.SQLAlchemy>=3\n", skipped)
+    assert skipped == [("flask-sqlalchemy", vi.NO_PINNED_VERSION)]
+
+
+def test_a_python_lockfile_is_discovered_and_no_longer_unread(tmp_path):
+    (tmp_path / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _parser in scan.found] == ["uv.lock"]
+    assert scan.not_read == []
+    assert [eco for _p, eco, _parser in scan.found] == ["PyPI"]
+
+
+def test_two_python_lockfiles_are_both_read_rather_than_one_being_dropped(
+        tmp_path):
+    """uv.lock does not resolve the tree more precisely than poetry.lock, so
+    neither may supersede the other -- during a migration the dropped one is
+    as likely to be the authoritative file. They stay out of MANIFESTS for
+    that reason, and scan_components de-duplicates the overlap."""
+    (tmp_path / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+    (tmp_path / "poetry.lock").write_text(POETRY_LOCK, encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert sorted(p.name for p, _e, _parser in scan.found) == [
+        "poetry.lock", "uv.lock"]
+    assert scan.not_read == []
+
+
+def test_a_lockfile_beside_requirements_does_not_supersede_it(tmp_path):
+    """An exported requirements.txt and a resolved lockfile are different
+    readings, and requirements files are additive. Dropping either would lose
+    real dependencies."""
+    (tmp_path / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("extra==1.0\n",
+                                               encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert sorted(p.name for p, _e, _parser in scan.found) == [
+        "requirements.txt", "uv.lock"]
+
+
+def test_the_python_lockfiles_stay_out_of_the_precedence_table():
+    """In MANIFESTS they would share an ecosystem and a precedence, which
+    keeps both files and double-counts; distinct precedences would silently
+    drop one. Neither is acceptable, so they are recognised elsewhere."""
+    for name in vi.PYPI_LOCKFILES:
+        assert name not in vi.MANIFESTS
+        assert name not in vi.UNPARSED_MANIFESTS
+
+
+def test_every_still_unparsed_format_maps_to_a_real_osv_ecosystem():
+    """A NOT READ line names the ecosystem the file would have belonged to.
+    A misspelt one there would be quoted in a report nobody could act on."""
+    for name, eco in vi.UNPARSED_MANIFESTS.items():
+        assert eco in vi.OSV_ECOSYSTEMS, (name, eco)
+
+
+# ---------------------------------------------------------------------------
+# composer.lock, packages.lock.json, Package.resolved, gradle.lockfile
+# ---------------------------------------------------------------------------
+
+def test_composer_lock_reads_both_sections_verbatim():
+    """Versions are passed through as written. `v6.5.0` and `6.5.0` both
+    resolve at OSV -- checked, 14 advisories either way -- so rewriting them
+    would only add a way to be wrong."""
+    got = vi.parse_composer_lock("""{
+      "packages":     [{"name": "guzzlehttp/guzzle", "version": "v6.5.0"}],
+      "packages-dev": [{"name": "phpunit/phpunit",   "version": "9.5.0"}]
+    }""")
+    assert got == [("guzzlehttp/guzzle", "v6.5.0"),
+                   ("phpunit/phpunit", "9.5.0")]
+
+
+def test_composer_branch_alias_is_reported_not_looked_up():
+    """`dev-main` is a branch, not a release. There is no such version on
+    Packagist, so a lookup would come back empty and read as clean."""
+    collected = []
+    got = vi.parse_composer_lock(
+        '{"packages": [{"name": "x/y", "version": "dev-main"}]}', collected)
+    assert got == []
+    assert collected == [("x/y", vi.NO_PINNED_VERSION)]
+
+
+def test_nuget_lock_uses_the_resolved_version_not_the_requested_range():
+    got = vi.parse_nuget_lock("""{
+      "version": 1,
+      "dependencies": {".NETCoreApp,Version=v6.0": {
+        "Newtonsoft.Json": {"type": "Direct",
+                            "requested": "[12.0.1, )",
+                            "resolved": "12.0.1"}}}
+    }""")
+    assert got == [("Newtonsoft.Json", "12.0.1")]
+
+
+def test_a_nuget_project_reference_is_not_a_package():
+    """`type: Project` points at a sibling project in the same solution.
+    Nothing on nuget.org could ever match it, so reporting it as an unchecked
+    package would spend the warning a reader is meant to trust."""
+    collected = []
+    got = vi.parse_nuget_lock("""{
+      "dependencies": {"net6.0": {"MyLib": {"type": "Project"}}}
+    }""", collected)
+    assert got == []
+    assert collected == []
+
+
+def test_swift_package_names_match_what_osv_keys_on():
+    """Checked against the live API: github.com/apple/swift-nio answers with
+    three advisories, while the same URL with its scheme or with .git answers
+    with none. Two of three plausible spellings would have reported every
+    Swift dependency as carrying nothing known."""
+    assert vi._swift_package_name(
+        "https://github.com/apple/swift-nio.git") == "github.com/apple/swift-nio"
+    assert vi._swift_package_name(
+        "git@github.com:apple/swift-nio.git") == "github.com/apple/swift-nio"
+    assert vi._swift_package_name(
+        "https://github.com/apple/swift-nio/") == "github.com/apple/swift-nio"
+
+
+def test_package_resolved_v2_and_v3_layout():
+    got = vi.parse_swift_resolved("""{
+      "pins": [{"identity": "swift-nio",
+                "location": "https://github.com/apple/swift-nio.git",
+                "state": {"version": "2.40.0"}}]
+    }""")
+    assert got == [("github.com/apple/swift-nio", "2.40.0")]
+
+
+def test_package_resolved_v1_layout_is_read_too():
+    """Which layout a project has depends on which Xcode last touched it, so
+    reading only one would silently skip half of them."""
+    got = vi.parse_swift_resolved("""{
+      "object": {"pins": [{"package": "Alamofire",
+                           "repositoryURL": "https://github.com/Alamofire/Alamofire.git",
+                           "state": {"version": "5.6.1"}}]}
+    }""")
+    assert got == [("github.com/Alamofire/Alamofire", "5.6.1")]
+
+
+def test_a_swift_branch_pin_has_no_version_to_look_up():
+    collected = []
+    got = vi.parse_swift_resolved("""{
+      "pins": [{"identity": "x",
+                "location": "https://github.com/a/b",
+                "state": {"branch": "main", "revision": "abc123"}}]
+    }""", collected)
+    assert got == []
+    assert collected == [("github.com/a/b", vi.NO_PINNED_VERSION)]
+
+
+def test_gradle_lockfile_keys_on_group_and_artifact():
+    got = vi.parse_gradle_lockfile(
+        "# This is a Gradle generated file\n"
+        "org.apache.logging.log4j:log4j-core:2.14.1=compileClasspath\n"
+        "com.google.guava:guava:31.0-jre=compileClasspath,runtimeClasspath\n"
+        "empty=annotationProcessor\n")
+    assert got == [("org.apache.logging.log4j:log4j-core", "2.14.1"),
+                   ("com.google.guava:guava", "31.0-jre")]
+
+
+def test_the_gradle_empty_line_is_not_a_dependency():
+    """`empty=` lists configurations that resolved to nothing. It names no
+    package, so it is neither a dependency nor an unchecked one."""
+    collected = []
+    assert vi.parse_gradle_lockfile("empty=conf1,conf2\n", collected) == []
+    assert collected == []
+
+
+def test_a_commented_out_gradle_dependency_is_not_read():
+    """The fixture that matters for the `#` check. Gradle's own header
+    comments carry no colons and would be dropped by the field count anyway,
+    so only a commented-out dependency line distinguishes a parser that
+    honours comments from one that does not -- and reporting a line somebody
+    deliberately disabled would be a finding against code that is not there.
+    """
+    collected = []
+    got = vi.parse_gradle_lockfile(
+        "# org.apache.logging.log4j:log4j-core:2.14.1=compileClasspath\n"
+        "#com.google.guava:guava:31.0-jre=runtimeClasspath\n", collected)
+    assert got == []
+    assert collected == []
+
+
+def test_a_malformed_gradle_line_is_skipped_rather_than_raising():
+    """A line with two fields instead of three is not a dependency this
+    parser can read. The field count has to reject it before the unpack: a
+    ValueError there is caught by scan_dependencies and costs the whole
+    manifest, so one stray line would take the real dependencies with it."""
+    collected = []
+    got = vi.parse_gradle_lockfile(
+        "group:artifact=compileClasspath\n"
+        "org.ok:lib:1.0=compileClasspath\n"
+        "one-field\n"
+        "a:b:c:d=conf\n", collected)
+    assert got == [("org.ok:lib", "1.0")]
+    assert collected == []
+
+
+def test_the_new_formats_are_discovered_rather_than_reported_unread(tmp_path):
+    for name, body in (
+            ("composer.lock", '{"packages": []}'),
+            ("packages.lock.json", '{"dependencies": {}}'),
+            ("Package.resolved", '{"pins": []}'),
+            ("gradle.lockfile", "empty=x\n")):
+        folder = tmp_path / name.replace(".", "_")
+        folder.mkdir()
+        (folder / name).write_text(body, encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert sorted(p.name for p, _e, _parser in scan.found) == [
+        "Package.resolved", "composer.lock", "gradle.lockfile",
+        "packages.lock.json"]
+    assert scan.not_read == []
+
+
+def test_every_parsed_format_names_an_ecosystem_osv_recognises():
+    """OSV validates the ecosystem string and returns HTTP 400 for one it
+    does not know, so a single misspelling turns every package in that
+    ecosystem into an error rather than a result."""
+    for name, (eco, _parser, _prec) in vi.MANIFESTS.items():
+        assert eco in vi.OSV_ECOSYSTEMS, (name, eco)
+
+
+# ---------------------------------------------------------------------------
+# pnpm-lock.yaml and yarn.lock -- read without a YAML parser
+#
+# The runtime is stdlib-only, and pyyaml would be this project's first
+# dependency, so both are read line-wise over the narrow part of the format
+# that carries the inventory. Every layout those tools have shipped is a
+# separate case here, because there is no library absorbing the differences.
+# ---------------------------------------------------------------------------
+
+def test_pnpm_lockfile_version_9_keys():
+    got = vi.parse_pnpm_lock("""
+lockfileVersion: '9.0'
+packages:
+  react@18.2.0:
+    resolution: {integrity: sha512-x}
+  '@babel/core@7.23.0':
+    resolution: {integrity: sha512-y}
+""")
+    assert got == [("react", "18.2.0"), ("@babel/core", "7.23.0")]
+
+
+def test_pnpm_lockfile_version_5_used_slashes():
+    """v5 wrote `/name/version` and v6 `/name@version`. A reader that knew
+    only one would return nothing for half the pnpm projects in existence."""
+    got = vi.parse_pnpm_lock("""
+lockfileVersion: 5.4
+packages:
+  /react/17.0.2:
+    resolution: {integrity: sha512-a}
+  /@babel/core/7.12.0:
+    resolution: {integrity: sha512-b}
+""")
+    assert got == [("react", "17.0.2"), ("@babel/core", "7.12.0")]
+
+
+def test_a_pnpm_peer_suffix_is_not_a_different_version():
+    """`react-dom@18.2.0(react@18.2.0)` and `/react-dom/18.2.0_react@17.0.2`
+    name a build of one release. Carried through, the suffix would be asked
+    about as if it were the version."""
+    assert vi.parse_pnpm_lock("""
+packages:
+  react-dom@18.2.0(react@18.2.0):
+    resolution: {integrity: sha512-z}
+""") == [("react-dom", "18.2.0")]
+    assert vi.parse_pnpm_lock("""
+packages:
+  /react-dom/17.0.2_react@17.0.2:
+    resolution: {integrity: sha512-c}
+""") == [("react-dom", "17.0.2")]
+
+
+def test_pnpm_only_reads_the_packages_block():
+    """`importers` and `dependencies` hold ranges and workspace links, not
+    the resolved inventory.
+
+    The skip list is asserted as well as the output, and that is the half
+    that bites. A reader that took every block would pick up `.`,
+    `dependencies`, `react` and `specifier`; none carries a version, so none
+    reaches the output -- they all land in `skipped` instead, where each
+    becomes a "dependency nobody checked" in the scan's own count. The ledger
+    row goes PARTIAL and the report names `dependencies` and `.` as unchecked
+    components, which spends the one warning a reader is meant to trust."""
+    collected = []
+    got = vi.parse_pnpm_lock("""
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      react:
+        specifier: ^18.0.0
+        version: 18.2.0
+packages:
+  react@18.2.0:
+    resolution: {integrity: sha512-x}
+""", collected)
+    assert got == [("react", "18.2.0")]
+    assert collected == []
+
+
+def test_a_pnpm_local_link_has_no_registry_release():
+    collected = []
+    got = vi.parse_pnpm_lock("""
+packages:
+  mylib@file:../mylib:
+    resolution: {directory: ../mylib}
+""", collected)
+    assert got == []
+    assert collected == [("mylib", vi.NO_PINNED_VERSION)]
+
+
+def test_yarn_classic_entries():
+    got = vi.parse_yarn_lock("""# yarn lockfile v1
+
+"@babel/code-frame@^7.0.0":
+  version "7.12.11"
+  resolved "https://registry.yarnpkg.com/x"
+
+react@^17.0.0:
+  version "17.0.2"
+""")
+    assert got == [("@babel/code-frame", "7.12.11"), ("react", "17.0.2")]
+
+
+def test_yarn_berry_spells_version_with_a_colon():
+    """Classic writes `version "7.0.0"` and berry `version: 7.0.0`. A reader
+    that knew one spelling would silently find nothing in the other."""
+    got = vi.parse_yarn_lock(
+        '\n"@babel/core@npm:^7.0.0":\n  version: 7.23.0\n')
+    assert got == [("@babel/core", "7.23.0")]
+
+
+def test_a_yarn_berry_workspace_is_not_a_registry_package():
+    """`workspace:`, `patch:`, `file:` and `portal:` have no release on the
+    registry. A patched package is among them deliberately: its version is
+    the upstream one, but what is installed is not that release, and
+    attaching upstream advisories to patched code is a claim about code
+    nobody read."""
+    collected = []
+    got = vi.parse_yarn_lock(
+        '\n"myapp@workspace:.":\n  version: 0.0.0-use.local\n'
+        '\n"left-pad@patch:left-pad@1.3.0#./p.patch":\n  version: 1.3.0\n',
+        collected)
+    assert got == []
+    assert sorted(n for n, _r in collected) == ["left-pad", "myapp"]
+
+
+def test_a_yarn_lockfile_supersedes_package_json(tmp_path):
+    """Both in MANIFESTS so this works: outside it, every pinned dependency
+    would be checked from the lockfile AND reported unchecked from
+    package.json's ranges -- a PARTIAL row for a fully read tree."""
+    (tmp_path / "package.json").write_text(
+        '{"dependencies": {"react": "^17.0.0"}}', encoding="utf-8")
+    (tmp_path / "yarn.lock").write_text(
+        '# yarn lockfile v1\nreact@^17.0.0:\n  version "17.0.2"\n',
+        encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _parser in scan.found] == ["yarn.lock"]
+    assert scan.not_read == []
+
+
+# ---------------------------------------------------------------------------
+# pom.xml
+# ---------------------------------------------------------------------------
+
+POM = """<?xml version="1.0"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.managed</groupId><artifactId>mgd</artifactId>
+        <version>9.9</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.logging.log4j</groupId>
+      <artifactId>log4j-core</artifactId><version>2.14.1</version>
+    </dependency>
+    <dependency>
+      <groupId>org.prop</groupId><artifactId>p</artifactId>
+      <version>${spring.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.inherited</groupId><artifactId>i</artifactId>
+    </dependency>
+  </dependencies>
+</project>"""
+
+
+def test_pom_reads_a_pinned_dependency_despite_the_namespace():
+    """Every element in a pom carries the Maven namespace, so matching on a
+    bare tag name finds nothing at all."""
+    assert vi.parse_pom_xml(POM) == [
+        ("org.apache.logging.log4j:log4j-core", "2.14.1")]
+
+
+def test_pom_reports_every_version_it_cannot_resolve():
+    """Three ways a Maven version is absent from the file in front of you: a
+    dependencyManagement declaration, a ${property}, and inheritance from a
+    parent POM. All three are unchecked, and a Spring Boot module is almost
+    entirely made of the third -- so this is the common case, not an edge."""
+    collected = []
+    vi.parse_pom_xml(POM, collected)
+    assert sorted(n for n, _r in collected) == [
+        "org.inherited:i", "org.managed:mgd", "org.prop:p"]
+    assert {r for _n, r in collected} == {vi.NO_PINNED_VERSION}
+
+
+def test_a_pom_with_a_doctype_is_refused():
+    """This stands in for defusedxml, which is a third-party package and so
+    unavailable. Every entity attack on xml.etree needs <!ENTITY>, and those
+    live only inside a DOCTYPE -- so refusing the declaration removes the
+    surface rather than hardening against it. The file comes out of the tree
+    under assessment, and a scanner that can be hung by a file it was pointed
+    at is a scanner that will be pointed at that file."""
+    bomb = ('<?xml version="1.0"?>'
+            '<!DOCTYPE lolz [<!ENTITY lol "lol">]>'
+            '<project><dependencies/></project>')
+    with pytest.raises(vi.VulnIntelError) as exc:
+        vi.parse_pom_xml(bomb)
+    assert "DOCTYPE" in str(exc.value)
+    assert "entity expansion" in str(exc.value)
+
+
+def test_malformed_xml_is_an_error_not_an_empty_inventory():
+    """Returning [] would make an unreadable pom indistinguishable from one
+    with no dependencies."""
+    with pytest.raises(vi.VulnIntelError):
+        vi.parse_pom_xml("<project><unclosed>")
+
+
+def test_deeply_nested_xml_does_not_exhaust_the_stack():
+    """The walk is recursive, so depth is capped. A RecursionError here would
+    be caught upstream as a manifest error, but it would cost the scan this
+    file for no good reason."""
+    deep = "<project>" + "<a>" * 5000 + "</a>" * 5000 + "</project>"
+    assert vi.parse_pom_xml(deep) == []
+
+
+def test_a_gradle_lockfile_outranks_a_pom_in_the_same_folder(tmp_path):
+    """The one Maven precedence that means something: the lockfile states
+    resolved versions, while the pom inherits most of its own from a parent
+    that is not in the folder."""
+    (tmp_path / "pom.xml").write_text(POM, encoding="utf-8")
+    (tmp_path / "gradle.lockfile").write_text(
+        "org.ok:lib:1.0=compileClasspath\n", encoding="utf-8")
+    scan = vi.discover_manifests(tmp_path)
+    assert [p.name for p, _e, _parser in scan.found] == ["gradle.lockfile"]

@@ -1,0 +1,162 @@
+name: ColdLight Scan
+description: >-
+  Scan a repository for vulnerable dependencies, insecure code, committed
+  secrets or AI/ML security problems, and publish the result to GitHub code
+  scanning. Read-only: nothing is installed, executed or exploited.
+author: Wh1teHatUn1c0rn
+branding:
+  icon: shield
+  color: blue
+
+# ---------------------------------------------------------------------------
+# Usage
+#
+#   permissions:
+#     contents: read
+#     security-events: write      # required to publish SARIF
+#
+#   steps:
+#     - uses: actions/checkout@v5
+#     - uses: Wh1teHatUn1c0rn/ColdLight_Framework@main
+#       with:
+#         scan: code
+#         fail-on: high
+#
+# `scan: history` needs the whole history, and will exit 2 on a shallow
+# checkout rather than report a clean one -- so that job needs
+# `actions/checkout` with `fetch-depth: 0`. That refusal is deliberate: a
+# truncated history finds almost nothing and looks exactly like a clean
+# result.
+# ---------------------------------------------------------------------------
+
+inputs:
+  scan:
+    description: >-
+      Which scan to run: code, deps, ai, history, sbom or ioc.
+    required: false
+    default: code
+  path:
+    description: >-
+      What to scan. A directory for code/deps/ai/history/ioc, or the SBOM
+      file itself for sbom.
+    required: false
+    default: "."
+  fail-on:
+    description: >-
+      Fail the job on findings at or above this severity (critical, high,
+      medium, low). Empty means report without gating -- which is usually
+      what you want alongside code scanning, since the Security tab is
+      already showing the findings.
+    required: false
+    default: ""
+  exclude:
+    description: >-
+      Newline-separated glob patterns to skip. Point this at test fixtures:
+      a repository full of deliberately vulnerable test data will otherwise
+      bury the real findings.
+    required: false
+    default: ""
+  baseline:
+    description: >-
+      Path to a committed baseline file. With one, the gate trips only on
+      findings NEW since it was accepted, which is what makes `fail-on`
+      adoptable on a repository that already has a backlog.
+    required: false
+    default: ""
+  sarif-file:
+    description: Where to write the SARIF report.
+    required: false
+    default: coldlight.sarif
+  upload:
+    description: >-
+      Publish the SARIF to GitHub code scanning. Needs
+      `security-events: write`. Set false to keep the file as an artifact
+      only.
+    required: false
+    default: "true"
+  python-version:
+    description: Python to run ColdLight on. 3.11 is the floor (tomllib).
+    required: false
+    default: "3.12"
+
+outputs:
+  sarif-file:
+    description: The SARIF report that was written.
+    value: ${{ inputs.sarif-file }}
+  findings:
+    description: How many findings the scan reported.
+    value: ${{ steps.scan.outputs.findings }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install ColdLight
+      shell: bash
+      # From the action's own checkout, so the version that runs is the
+      # version you pinned this action to. Installing from PyPI would let a
+      # pinned action run unpinned code.
+      run: python -m pip install --no-input "${{ github.action_path }}"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        CL_SCAN: ${{ inputs.scan }}
+        CL_PATH: ${{ inputs.path }}
+        CL_FAIL_ON: ${{ inputs.fail-on }}
+        CL_EXCLUDE: ${{ inputs.exclude }}
+        CL_BASELINE: ${{ inputs.baseline }}
+        CL_SARIF: ${{ inputs.sarif-file }}
+      run: |
+        set -uo pipefail
+
+        args=(scan "$CL_SCAN" "$CL_PATH" --sarif "$CL_SARIF" --json cl.json)
+
+        if [ -n "$CL_FAIL_ON" ]; then
+          args+=(--fail-on "$CL_FAIL_ON")
+        fi
+        if [ -n "$CL_BASELINE" ]; then
+          args+=(--baseline "$CL_BASELINE")
+        fi
+        # One --exclude per line. Quoted so a pattern with a space or a
+        # glob is passed through rather than expanded by this shell.
+        while IFS= read -r pattern; do
+          [ -n "$pattern" ] && args+=(--exclude "$pattern")
+        done <<< "$CL_EXCLUDE"
+
+        coldlight "${args[@]}"
+        status=$?
+
+        # Reported, not swallowed. 2 means the scan did not assess its
+        # target -- a shallow history, an unreadable SBOM -- and that
+        # outranks the findings gate, because a total from a scan that did
+        # not finish cannot be trusted.
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+
+        count=$(python -c "
+        import json, sys
+        try:
+            with open('cl.json', encoding='utf-8') as fh:
+                print(len(json.load(fh).get('findings') or []))
+        except Exception:
+            print(0)
+        ")
+        echo "findings=$count" >> "$GITHUB_OUTPUT"
+        echo "ColdLight $CL_SCAN: $count finding(s), exit $status"
+        exit $status
+
+    - name: Publish to code scanning
+      # `always()` on purpose. A scan that tripped its gate, or that refused
+      # to assess a shallow history, is exactly when somebody needs to see
+      # the result -- and the SARIF it wrote records that refusal as
+      # executionSuccessful: false rather than as a clean run.
+      if: ${{ always() && inputs.upload == 'true' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: coldlight-${{ inputs.scan }}

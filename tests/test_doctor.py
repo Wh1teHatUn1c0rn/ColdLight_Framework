@@ -868,3 +868,71 @@ def test_a_genuine_network_block_in_dns_still_says_so():
 ])
 def test_tls_errors_are_told_apart_from_unreachable_ones(text, expected):
     assert rd._looks_like_tls(text) is expected
+
+
+# ---------------------------------------------------------------------------
+# The console's own dependency
+#
+# `gui` is the first line of the README's quick start, and the preflight used
+# to say nothing about it: on a Linux box without python3-tk the window fails
+# and `doctor` reported a healthy machine.
+# ---------------------------------------------------------------------------
+
+def test_the_tkinter_check_names_the_command_it_affects(monkeypatch):
+    """On the FAILURE branch, which is this module's convention: check_module
+    and check_tool both set affects only when the check fails, because the
+    "commands that will not work" section reads it only then. Asserting it on
+    the passing branch would mean changing that convention for one check."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def refuse(name, *args, **kwargs):
+        if name == "tkinter":
+            raise ImportError("No module named '_tkinter'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse)
+    check = rd.check_tkinter()
+    assert "gui" in check.affects
+    assert check.group == rd.GROUP_TOOLS
+
+
+def test_tkinter_present_is_reported_without_claiming_a_display():
+    """Importing tkinter works headless; only creating a window needs a
+    display. Opening one here would mean a preflight that can block on an X
+    connection, so the check says what it did not check."""
+    check = rd.check_tkinter()
+    assert check.status == rd.STATUS_OK
+    assert "display" in check.detail
+    assert "not checked" in check.detail
+
+
+def test_a_tkinter_that_will_not_import_is_reported_missing(monkeypatch):
+    """The real failure mode, and the reason this does an import rather than
+    a find_spec: on Debian and Ubuntu the Python half of tkinter ships with
+    the stdlib while `_tkinter` does not, so find_spec finds a module that
+    raises on import. A check written that way passes on exactly the machine
+    it exists to warn about."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def refuse(name, *args, **kwargs):
+        if name == "tkinter":
+            raise ImportError("No module named '_tkinter'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse)
+    check = rd.check_tkinter()
+    assert check.status == rd.STATUS_MISSING
+    assert "_tkinter" in check.detail
+    assert "python3-tk" in check.remedy
+    # And it must not read as a reason to distrust the rest of the tool.
+    assert "Every other command works without it" in check.remedy
+
+
+def test_the_tkinter_check_is_in_the_preflight():
+    """A check that exists but is never run is worth nothing."""
+    names = {c.name for c in rd.run(offline=True).checks}
+    assert any("tkinter" in name for name in names)

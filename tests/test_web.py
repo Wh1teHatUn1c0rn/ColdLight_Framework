@@ -583,3 +583,20 @@ def test_a_genuine_refusal_is_still_a_refusal(monkeypatch):
                         lambda address, timeout=None: _Socket())
 
     assert web._try_version("example.com", 443, "TLSv1", 1) == "refused"
+
+
+def test_meets_threshold_is_not_case_sensitive():
+    """A severity the lookup does not recognise scores 0, so a finding spelled
+    "high" would sit in the report at HIGH and never trip --fail-on high. The
+    gate passing quietly is worse than the gate being wrong loudly."""
+    findings = [web.WebFinding("CSP", "high", "No policy")]
+    assert web.meets_threshold(findings, "high") is True
+    assert web.meets_threshold(findings, "HIGH") is True
+    assert web.meets_threshold(findings, "critical") is False
+
+
+def test_an_unknown_severity_does_not_trip_a_gate_it_cannot_be_compared_to():
+    """Normalising case must not become "treat anything unparseable as
+    severe": a value that is not a severity at all still scores 0."""
+    findings = [web.WebFinding("CSP", "banana", "No policy")]
+    assert web.meets_threshold(findings, "low") is False

@@ -112,6 +112,17 @@ domains = ["corp.example.com"]
 # false = skip the MTA-STS policy fetch (DNS only)
 fetch_policy = true
 
+# [stages.web]
+# Response headers, cookie flags, TLS versions, the certificate, the
+# HTTP-to-HTTPS redirect, security.txt, and the hostnames Certificate
+# Transparency shows. Every request is one an ordinary visit makes: nothing is
+# fuzzed, guessed or port-scanned.
+# urls = ["https://corp.example.com"]
+# false = do not query the public Certificate Transparency log
+# certificate_transparency = true
+# false = do not cross-reference disclosed software versions against NVD
+# cve_lookup = true
+
 # [stages.awareness]
 # Results from an awareness campaign (hostnames/usernames -- handle as PII).
 # db = "hits.db"
@@ -119,6 +130,17 @@ fetch_policy = true
 [stages.detect]
 # Also emit the purple-team deliverables: Sigma rules, ATT&CK layer, checklist.
 enabled = true
+
+# --- work done outside ColdLight --------------------------------------------
+
+# [evidence]
+# Seven classes are outside this tool entirely -- network, web application
+# logic, cloud and IAM, identity, wireless, physical, mobile -- and without
+# this they all read as "nobody looked". Point at a file listing the other
+# assessments and the ledger describes the engagement instead. It never
+# reports that work as ColdLight's, and never changes a stage's own verdict.
+# Write a template with `coldlight assurance --init-evidence evidence.toml`.
+# file = "evidence.toml"
 
 # --- triage -----------------------------------------------------------------
 
@@ -180,8 +202,18 @@ class Profile:
     ioc_stale_after: int | None = None
     mail_domains: list[str] = field(default_factory=list)
     mail_fetch_policy: bool = True
+    web_urls: list[str] = field(default_factory=list)
+    # Both extras are on by default, as they are on the command. They
+    # are the two calls that leave the target: a public log lookup and
+    # an NVD cross-reference.
+    web_check_ct: bool = True
+    web_check_cve: bool = True
     awareness_db: str = ""
     detect_enabled: bool = False
+    # Assessments done outside ColdLight, so the ledger describes the
+    # engagement rather than this tool's slice of it. Never changes a
+    # stage's own verdict -- see coldlight_assurance.load_evidence.
+    evidence_file: str = ""
     # triage / gates / output
     vex_triage: str = ""
     fail_on: str = ""
@@ -212,6 +244,8 @@ class Profile:
             stages.append("AI runtime behaviour")
         if self.mail_domains:
             stages.append("email posture")
+        if self.web_urls:
+            stages.append("web surface")
         if self.awareness_db:
             stages.append("awareness")
         if self.detect_enabled:
@@ -252,9 +286,11 @@ def load_profile(path: str | Path) -> Profile:
     ioc = stages.get("ioc", {}) or {}
     history = stages.get("history", {}) or {}
     mail = stages.get("mail", {}) or {}
+    web = stages.get("web", {}) or {}
     awareness = stages.get("awareness", {}) or {}
     detect = stages.get("detect", {}) or {}
     vex = data.get("vex", {}) or {}
+    evidence = data.get("evidence", {}) or {}
     gates = data.get("gates", {}) or {}
     output = data.get("output", {}) or {}
 
@@ -282,8 +318,12 @@ def load_profile(path: str | Path) -> Profile:
         history_allow_shallow=bool(history.get("allow_shallow", False)),
         mail_domains=_as_list(mail.get("domains")),
         mail_fetch_policy=bool(mail.get("fetch_policy", True)),
+        web_urls=_as_list(web.get("urls")),
+        web_check_ct=bool(web.get("certificate_transparency", True)),
+        web_check_cve=bool(web.get("cve_lookup", True)),
         awareness_db=str(awareness.get("db", "") or ""),
         detect_enabled=bool(detect.get("enabled", False)),
+        evidence_file=str(evidence.get("file", "") or ""),
         vex_triage=str(vex.get("triage", "") or ""),
         fail_on=str(gates.get("fail_on", "") or ""),
         baseline=str(gates.get("baseline", "") or ""),
@@ -308,8 +348,10 @@ def merge_args(profile: Profile, args) -> Profile:
     pick("ioc_packs", getattr(args, "ioc_pack", None), is_list=True)
     pick("history_paths", getattr(args, "history", None), is_list=True)
     pick("mail_domains", getattr(args, "domain", None), is_list=True)
+    pick("web_urls", getattr(args, "web", None), is_list=True)
     pick("awareness_db", getattr(args, "hits", None))
     pick("vex_triage", getattr(args, "vex", None))
+    pick("evidence_file", getattr(args, "evidence", None))
     pick("fail_on", getattr(args, "fail_on", None))
     pick("baseline", getattr(args, "baseline", None))
     pick("out_dir", getattr(args, "out_dir", None))
@@ -338,7 +380,8 @@ def validate_profile(profile: Profile) -> tuple[list[str], list[str]]:
     if not profile.configured_stages:
         errors.append(
             "no stages configured: set at least one of deps, sbom, code, ai, "
-            "mail or awareness (or pass --deps/--code/--ai/--domain/--hits)"
+            "mail, web or awareness (or pass --deps/--code/--ai/--domain/"
+            "--web/--hits)"
         )
 
     # Half a configured indicator stage is refused, not quietly skipped.
@@ -357,6 +400,18 @@ def validate_profile(profile: Profile) -> tuple[list[str], list[str]]:
     if profile.ioc_stale_after is not None and profile.ioc_stale_after < 0:
         errors.append("stages.ioc stale_after cannot be negative; omit it "
                       "for the default window")
+
+    # Checked here, before any stage runs, because `run()` wraps the ledger
+    # build in a bare except -- the ledger must never break the run -- and a
+    # malformed evidence file inside that would silently remove the whole
+    # ledger while the run still exited 0. A configuration error has to be
+    # one.
+    if profile.evidence_file:
+        import coldlight_assurance as asr
+        try:
+            asr.load_evidence(profile.evidence_file)
+        except asr.AssuranceError as exc:
+            errors.append(f"evidence.file: {exc}")
 
     valid_formats = {"html", "md", "json"}
     unknown = [f for f in profile.formats if f not in valid_formats]
@@ -858,6 +913,54 @@ def stage_mail(profile: Profile, out_dir: Path) -> StageResult:
     return result
 
 
+def stage_web(profile: Profile, out_dir: Path) -> StageResult:
+    """Read each URL's HTTP, TLS and surface posture. Observes, never probes.
+
+    No baseline is applied, and the summary says so. These findings describe
+    somebody else's live configuration rather than a backlog in our own tree,
+    and `web audit` offers no --baseline for the same reason. Accepting "this
+    site serves no CSP" as a carried backlog would also hide the day it
+    starts mattering.
+    """
+    import coldlight_web as web
+
+    result = StageResult(name="web surface")
+    totals = 0
+    tripped = False
+    verdicts = []
+
+    search = None
+    if profile.web_check_cve:
+        import coldlight_vulnintel as vi
+        search = vi.nvd_search
+
+    for index, url in enumerate(profile.web_urls, start=1):
+        audit = web.audit_url(
+            url,
+            discover=web.ct_lookup if profile.web_check_ct else None,
+            search=search,
+        )
+        suffix = "" if len(profile.web_urls) == 1 else f"-{index}"
+        result.artifacts.append(_write_json(
+            out_dir / f"web{suffix}.json", web.json_report(audit)))
+
+        totals += len(audit.findings)
+        if profile.fail_on and web.meets_threshold(audit.findings,
+                                                   profile.fail_on):
+            tripped = True
+        verdicts.append(audit.host or url)
+
+    result.findings = totals
+    # new_findings stays None: no baseline was applied, and reporting 0 new
+    # would read as "nothing changed since we accepted it" when nothing was
+    # ever accepted.
+    result.new_findings = None
+    result.summary = (f"{', '.join(verdicts)} — {totals} findings "
+                      f"(no baseline applied)")
+    result.gate_tripped = tripped
+    return result
+
+
 def stage_awareness(profile: Profile, out_dir: Path) -> StageResult:
     import coldlight_engagement as eng
 
@@ -942,6 +1045,7 @@ STAGES = [
     ("indicators", lambda p: bool(p.ioc_packs and p.ioc_paths), stage_ioc),
     ("AI runtime behaviour", lambda p: bool(p.probe_scope), stage_probe),
     ("email posture", lambda p: bool(p.mail_domains), stage_mail),
+    ("web surface", lambda p: bool(p.web_urls), stage_web),
     ("awareness", lambda p: bool(p.awareness_db), stage_awareness),
     ("detection artifacts", lambda p: p.detect_enabled, stage_detect),
 ]
@@ -988,8 +1092,14 @@ def run(profile: Profile, *, progress=None) -> AssessmentRun:
     # statuses are passed directly since run.json does not exist yet.
     try:
         import coldlight_assurance as asr
+        # validate_profile has already proved this file parses, so the only
+        # way it fails here is a race with something editing it mid-run.
+        evidence = (asr.load_evidence(profile.evidence_file)
+                    if profile.evidence_file else None)
         run_result.ledger = asr.build_ledger(
-            out_dir, manifest={"stages": [s.to_dict() for s in run_result.stages]})
+            out_dir,
+            manifest={"stages": [s.to_dict() for s in run_result.stages]},
+            evidence=evidence)
     except Exception:  # noqa: BLE001 - the ledger must never break the run
         run_result.ledger = None
 
@@ -1077,6 +1187,7 @@ def _build_report(profile: Profile, out_dir: Path,
     probe_paths = _artifacts(run_result.stages, "AI runtime behaviour", ".json")
     ioc_paths = _artifacts(run_result.stages, "indicators", ".json")
     mail_paths = _artifacts(run_result.stages, "email posture", ".json")
+    web_paths = _artifacts(run_result.stages, "web surface", ".json")
 
     awareness_ok = any(s.name == "awareness" and s.ok
                        for s in run_result.stages)
@@ -1090,6 +1201,7 @@ def _build_report(profile: Profile, out_dir: Path,
         probe_paths=probe_paths,
         ioc_paths=ioc_paths,
         mail_paths=mail_paths,
+        web_paths=web_paths,
         hits_db=profile.awareness_db if awareness_ok else None,
         vex_path=profile.vex_triage or None,
         extra_limitations=run_result.limitations(),
