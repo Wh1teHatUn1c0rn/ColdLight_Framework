@@ -97,6 +97,7 @@ py-modules = [
     "coldlight_stix",
     "coldlight_vex",
     "coldlight_vulnintel",
+    "coldlight_web",
 ]
 
 [tool.pytest.ini_options]

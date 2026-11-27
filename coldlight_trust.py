@@ -105,6 +105,26 @@ def ssl_context() -> ssl.SSLContext:
     return _ssl_ctx
 
 
+def fresh_context() -> ssl.SSLContext:
+    """A context with the same trust store, but not the shared one.
+
+    For the rare caller that must CHANGE a setting on its context -- pinning
+    a protocol version to ask a server whether it still accepts it, say.
+    Doing that to `ssl_context()` would be a process-wide edit: it is
+    memoised, so the next NVD lookup and the next policy fetch would inherit
+    the pin. That happened, and every later call failed with
+    TLSV1_ALERT_PROTOCOL_VERSION until the process restarted.
+
+    Verification is still not negotiable here. This returns a context built
+    the same way from the same bundle; what it does not do is hand back the
+    object everyone else is using.
+    """
+    context = ssl.create_default_context(cafile=ca_bundle())
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
 def reset() -> None:
     """Drop the memoised context.
 

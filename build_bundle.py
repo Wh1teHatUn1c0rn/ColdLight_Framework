@@ -75,6 +75,7 @@ MODULES = [
     "coldlight_stix",
     "coldlight_vex",
     "coldlight_vulnintel",
+    "coldlight_web",
 ]
 
 # Non-module files the CLI needs on disk for `new` and `build`.
