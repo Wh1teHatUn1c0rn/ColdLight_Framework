@@ -44,6 +44,7 @@ The deliverable (everything above, as one report):
 Email authentication (why a phishing simulation succeeds):
 
     python coldlight.py mail audit example.com   # SPF/DKIM/DMARC/MTA-STS posture
+    python coldlight.py web audit https://example.com  # headers, TLS, subdomains
 
 VEX (tell downstream which findings actually apply):
 
@@ -152,6 +153,39 @@ def _stage_usb(cfg: CampaignConfig, exe_path: Path, out_dir: Path,
 # ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
+
+def cmd_web_audit(args: argparse.Namespace) -> int:
+    """Read a site's HTTP, TLS and surface posture. Observes, never probes."""
+    import coldlight_web as web
+
+    search = None
+    if not args.no_cve:
+        import coldlight_vulnintel as vi
+        search = vi.nvd_search
+
+    try:
+        audit = web.audit_url(
+            args.url,
+            discover=None if args.no_ct else web.ct_lookup,
+            search=search,
+        )
+    except web.WebAuditError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    print(web.text_report(audit, verbose=args.verbose))
+
+    if args.json:
+        import json as _json
+        Path(args.json).write_text(
+            _json.dumps(web.json_report(audit), indent=2), encoding="utf-8")
+        print(f"\nreport written to {args.json}")
+
+    if args.fail_on and web.meets_threshold(audit.findings, args.fail_on):
+        print(f"\nFAIL: findings at or above {args.fail_on.upper()}.")
+        return 1
+    return 0
+
 
 def cmd_gui(args: argparse.Namespace) -> int:
     """Open the campaign console.
@@ -1764,6 +1798,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui = sub.add_parser(
         "gui", help="open the campaign console (a window, not a terminal)")
     p_gui.set_defaults(func=cmd_gui)
+
+    p_web = sub.add_parser(
+        "web", help="web-surface posture of a URL (headers, TLS, subdomains)")
+    web_sub = p_web.add_subparsers(dest="web_command", required=True)
+    p_web_audit = web_sub.add_parser(
+        "audit", help="what a browser can see about a site, and what it means")
+    p_web_audit.add_argument("url", help="e.g. https://example.com")
+    p_web_audit.add_argument(
+        "--fail-on", metavar="SEVERITY",
+        help="exit 1 if any finding is >= this (critical/high/medium/low)")
+    p_web_audit.add_argument("--json", help="write the full report here")
+    p_web_audit.add_argument("--verbose", "-v", action="store_true",
+                             help="include the remediation for each finding")
+    p_web_audit.add_argument(
+        "--no-ct", action="store_true",
+        help="skip the Certificate Transparency lookup (a third-party log)")
+    p_web_audit.add_argument(
+        "--no-cve", action="store_true",
+        help="skip the NVD cross-reference (offline, or to avoid its rate "
+             "limit)")
+    p_web_audit.set_defaults(func=cmd_web_audit)
 
     p_new = sub.add_parser("new", help="scaffold a new campaign config")
     p_new.add_argument("name")

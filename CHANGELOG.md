@@ -124,6 +124,59 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **`web audit`: the part of a domain that `mail audit` never looked at.**
+  Response headers and cookie flags, which TLS versions are still accepted
+  and what the certificate says, the HTTP-to-HTTPS redirect, security.txt,
+  and every subdomain in Certificate Transparency. On the console it is a
+  section of the Assessment tab.
+
+  It observes; it does not probe. Every request is one a browser makes on an
+  ordinary visit, plus one lookup in a public log — no payloads, no parameter
+  fuzzing, no directory guessing, no port scanning. A finding is "this
+  control is absent or weak", never "I got in".
+
+  TWO HONESTY RULES SHAPE MOST OF THE CODE, and both have probes behind them.
+  Inconclusive is not clean: a server disclosing no version cannot be
+  cross-referenced against NVD, so it is reported as undetermined with the
+  reason rather than passed over, because silence there reads as "no known
+  vulnerabilities". And a protocol version the local OpenSSL refuses to speak
+  says something about this machine, not the server, so it is recorded as
+  untestable rather than refused — a claim about the wrong end of the
+  connection otherwise.
+
+  Verification is never weakened to learn more. What is wrong with a bad
+  certificate is read out of the verification error rather than by
+  reconnecting with checks off.
+
+  AND A REAL BUG IT FOUND, in `coldlight_trust` rather than here. The
+  protocol-version probe set `minimum_version` on the context
+  `trust.ssl_context()` returns — which is memoised and shared by every
+  network call ColdLight makes. One probe for TLS 1.0 pinned the whole
+  process, so the Certificate Transparency lookup failed with
+  TLSV1_ALERT_PROTOCOL_VERSION and so would every later NVD, OSV and MTA-STS
+  call. Found by running the audit, not by reading it. The fix is
+  `trust.fresh_context()` — same bundle, same verification, a different
+  object — and it belongs in the trust module, because building a context in
+  the caller would have given one module a trust store assembled separately
+  from everyone else's, which is the exact failure that module exists to end.
+
+  Three test gaps came out of the probes rather than out of review. A URL of
+  `not a url` was accepted, because it became `https://not a url` and
+  `urlsplit` reported a hostname — the fetch then failed with a message about
+  the connection instead of about the input; there is a hostname guard now. A
+  wildcard certificate matching two labels was untested, so loosening
+  `*.example.com` to a suffix check left the suite green. And the branch
+  turning "no protocols available" into "untestable" had nothing exercising
+  it, because every other TLS test stubs the whole probe; two tests now drive
+  `_try_version` itself.
+
+  A web report is written to the reports folder as evidence but is not listed
+  as an `engagement` source, because engagement has no `--web` input. Writing
+  nothing would lose it; listing it would make the assembly fail on a flag
+  that does not exist. The window says which of the two it is.
+
+  73 tests, 13 probes.
+
 - **One reports folder, and one report.** Each scan on the console now writes
   its findings to a predictable path — `deps.json`, `code.json`,
   `mail.json` — inside a folder set once in the window's top bar, and the

@@ -71,6 +71,13 @@ CT_URL = "https://crt.sh/?q=%25.{domain}&output=json"
 CT_TIMEOUT = 45
 CT_MAX = 500
 
+# A hostname, loosely. Loose on purpose -- localhost, an IPv6 literal and an
+# internal single-label name are all legitimate targets -- but tight enough
+# to refuse something that is not a host at all. Without this, `web audit
+# "not a url"` became https://not a url and failed inside urllib with a
+# message about the connection rather than about the input.
+HOSTNAME_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?\Z")
+
 # `Server: nginx/1.18.0` and friends. A bare product with no version is
 # matched too, so the absence of a version can be REPORTED rather than
 # silently skipped.
@@ -556,6 +563,8 @@ def audit_url(url: str, *, fetch=http_fetch, probe=tls_probe,
     parts = urlsplit(url if "://" in url else f"https://{url}")
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise WebAuditError(f"not an http(s) URL: {url}")
+    if not HOSTNAME_RE.match(parts.hostname):
+        raise WebAuditError(f"not a hostname: {parts.hostname!r} (from {url})")
 
     audit = WebAudit(url=urlunsplit(parts), host=parts.hostname,
                      scheme=parts.scheme)

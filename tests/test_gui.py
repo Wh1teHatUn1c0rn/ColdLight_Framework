@@ -76,7 +76,7 @@ def _state(**kw):
     base = dict(config=str(ROOT / "campaign.toml"), name="demo",
                 ingest_token="i" * 24, admin_token="d" * 24,
                 qr_base_url="https://collector.example", qr_campaign="c1",
-                domain="example.com",
+                domain="example.com", web_url="https://example.com",
                 scope_file=str(ROOT / "campaign.toml"),   # any existing file
                 scope_target="https://staging.example.com/api",
                 deps_path=str(ROOT), cve_id="CVE-2021-44228",
@@ -440,7 +440,7 @@ def test_the_whole_surface_is_declared_and_described():
     edit here too -- which is the moment to ask whether it needs a guard."""
     assert [s.key for s in gui.STEPS] == [
         "new", "validate", "build", "qr", "serve", "report",
-        "mail", "scope_init", "scope_check", "scope_target",
+        "mail", "web", "scope_init", "scope_check", "scope_target",
         "code", "engagement", "deps", "cve", "vulns", "kev"]
     for step in gui.STEPS:
         assert step.label and step.blurb
@@ -781,3 +781,42 @@ def test_the_cli_passthrough_flag_is_documented():
     """An operator debugging a frozen console has to be able to run the same
     thing by hand, so the flag is in the docstring rather than hidden."""
     assert gui.CLI_FLAG in (gui.__doc__ or "")
+
+
+def test_a_web_audit_writes_evidence_that_cannot_be_assembled_yet(tmp_path):
+    """Both halves of an honest compromise. engagement has no --web flag, so
+    the file is written to keep the evidence and deliberately left out of the
+    assembly -- listing it would make the assembly fail on a flag that does
+    not exist."""
+    state = _state(reports_dir=str(tmp_path))
+    argv = gui.argv_for(gui.STEPS_BY_KEY["web"], state, _usable())
+    assert argv[argv.index("--json") + 1].endswith("web.json")
+    assert "web" in gui.REPORT_FILES
+    assert "web" not in gui.REPORT_SOURCES
+    (tmp_path / "web.json").write_text("{}", encoding="utf-8")
+    assert "web.json" not in " ".join(gui.assembled_sources(str(tmp_path)))
+
+
+@pytest.mark.parametrize("url,reason", [
+    ("", "Give the URL"),
+    ("   ", "Give the URL"),
+    ("https://example.com /x", "not a URL"),
+    ("ftp://example.com", "Only http and https"),
+])
+def test_a_url_the_audit_cannot_use_is_refused(url, reason):
+    why = gui.blockers(gui.STEPS_BY_KEY["web"], _state(web_url=url))
+    assert any(reason in item for item in why), why
+
+
+@pytest.mark.parametrize("url", ["https://example.com", "http://example.com",
+                                 "example.com"])
+def test_a_usable_url_is_accepted_including_a_bare_host(url):
+    assert gui.blockers(gui.STEPS_BY_KEY["web"], _state(web_url=url)) == []
+
+
+def test_the_web_opt_outs_are_passed_only_when_ticked():
+    plain = gui.argv_for(gui.STEPS_BY_KEY["web"], _state(), _usable())
+    skipped = gui.argv_for(gui.STEPS_BY_KEY["web"],
+                           _state(web_no_ct=True, web_no_cve=True), _usable())
+    assert "--no-ct" not in plain and "--no-cve" not in plain
+    assert "--no-ct" in skipped and "--no-cve" in skipped

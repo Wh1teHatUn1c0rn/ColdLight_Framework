@@ -137,6 +137,10 @@ STEPS: tuple[Step, ...] = (
          "Can somebody send mail as this domain? SPF, DKIM, DMARC, MTA-STS "
          "and DNSSEC, over public DNS. Nothing is sent to the domain's mail "
          "servers."),
+    Step("web", "Web posture",
+         "Headers, cookie flags, TLS versions, the certificate, the "
+         "HTTP-to-HTTPS redirect, security.txt, and the subdomains in "
+         "Certificate Transparency. Observes only -- nothing is probed."),
     Step("scope_init", "Authorization template",
          "Write a commented scope file to fill in. It is refused until the "
          "placeholder authorization reference is replaced."),
@@ -183,7 +187,7 @@ TABS: tuple[Tab, ...] = (
     Tab("assessment", "Assessment",
         "Posture and authorization. Everything here is passive: public DNS, "
         "a published policy file, and a local text file.",
-        ("mail", "scope_init", "scope_check", "scope_target")),
+        ("mail", "web", "scope_init", "scope_check", "scope_target")),
     Tab("vulns", "Vulnerabilities",
         "What is known to be broken, and what to upgrade to. Read-only "
         "lookups against OSV.dev, NVD and CISA -- nothing is probed and no "
@@ -362,6 +366,9 @@ class State:
     # assessment
     domain: str = ""
     mail_fail_on: str = "high"
+    web_url: str = ""
+    web_no_ct: bool = False
+    web_no_cve: bool = False
     scope_file: str = "scope.toml"
     scope_target: str = ""
     # vulnerabilities
@@ -469,6 +476,15 @@ def blockers(step: Step, state: State, interp: Interpreter | None = None) -> lis
         problem = _domain_problem(state.domain)
         if problem:
             out.append(problem)
+    if step.key == "web":
+        target = state.web_url.strip()
+        if not target:
+            out.append("Give the URL to audit, e.g. https://example.com")
+        elif " " in target:
+            out.append(f"That is not a URL: {target}")
+        elif ("://" in target
+                and not target.lower().startswith(("http://", "https://"))):
+            out.append(f"Only http and https can be audited: {target}")
     if step.key == "scope_init":
         target = state.scope_file.strip()
         if not target:
@@ -509,7 +525,7 @@ def blockers(step: Step, state: State, interp: Interpreter | None = None) -> lis
                        f"findings will land in {state.reports_dir.strip()}.")
         if state.report_format not in REPORT_FORMATS:
             out.append(f"Unknown report format: {state.report_format}")
-    if step.key in REPORT_SOURCES and not state.reports_dir.strip():
+    if step.key in REPORT_FILES and not state.reports_dir.strip():
         out.append("Set the reports folder, so the findings can be found "
                    "again afterwards.")
     if step.key == "vulns":
@@ -536,10 +552,17 @@ SEVERITIES = ("critical", "high", "medium", "low")
 
 REPORT_FORMATS = ("html", "md", "json")
 
-# Steps that produce a findings file, and the flag `engagement` reads it
-# back with. A lookup (cve, vulns, kev) is deliberately absent: those answer
-# a question about the world, not a question about your system, so folding
-# them into an assessment report would overstate what was examined.
+# Steps that write a findings file. A lookup (cve, vulns, kev) is
+# deliberately absent: those answer a question about the world, not a
+# question about your system, so folding them into an assessment report
+# would overstate what was examined.
+REPORT_FILES = ("deps", "code", "mail", "web")
+
+# The subset `engagement` can read back, and the flag it reads each with.
+# `web` is missing on purpose: engagement has no --web flag yet. Writing the
+# file anyway keeps the evidence; listing it here would make the assembly
+# fail on a flag that does not exist, which reads as the assembly being
+# broken. The window says which of the two a file is.
 REPORT_SOURCES = {
     "deps": "--vuln",
     "code": "--code",
@@ -554,7 +577,7 @@ def report_path(reports_dir: str, step_key: str) -> Path | None:
     scan. The question being answered is "where did the results go", and the
     honest answer to that is one place, said once.
     """
-    if step_key not in REPORT_SOURCES or not (reports_dir or "").strip():
+    if step_key not in REPORT_FILES or not (reports_dir or "").strip():
         return None
     return Path(reports_dir.strip()).resolve() / f"{step_key}.json"
 
@@ -675,6 +698,13 @@ def argv_for(step: Step, state: State,
             Path(state.reports_dir.strip()).resolve()
             / f"engagement.{state.report_format}")
         return argv + ["--out", out_file]
+    if step.key == "web":
+        argv += ["web", "audit", state.web_url.strip(), "--verbose"]
+        if state.web_no_ct:
+            argv.append("--no-ct")
+        if state.web_no_cve:
+            argv.append("--no-cve")
+        return argv + _report_args(step, state)
     if step.key == "scope_init":
         return argv + ["scope", "--init", state.scope_file.strip()]
     if step.key == "scope_check":
@@ -1092,7 +1122,24 @@ def launch(argv: list[str] | None = None) -> int:
     ttk.Button(box, text="Audit the domain", command=go("mail")).grid(
         row=3, column=1, sticky="w", pady=(8, 0))
 
-    box = section(f, 2, "Authorization scope")
+    box = section(f, 2, "Web posture")
+    ttk.Label(box, text=STEPS_BY_KEY["web"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+    add_field(box, 1, "URL", "web_url", width=38)
+    add_flag(box, 2, "Skip the Certificate Transparency lookup (third-party "
+                     "log)", "web_no_ct")
+    add_flag(box, 3, "Skip the NVD cross-reference (offline, or its rate "
+                     "limit)", "web_no_cve")
+    ttk.Label(box, text="Writes web.json to the reports folder as evidence. "
+                        "One report cannot fold it in yet -- engagement has "
+                        "no --web input.",
+              wraplength=760, justify="left", foreground="#555").grid(
+        row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+    ttk.Button(box, text="Read the site's posture", command=go("web")).grid(
+        row=5, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 3, "Authorization scope")
     ttk.Label(box, text="Nothing active runs without this. The template is "
                         "refused until you replace the placeholder reference, "
                         "and dates are compared in UTC.",
@@ -1210,6 +1257,9 @@ def launch(argv: list[str] | None = None) -> int:
         state.allow_placeholders = flags["allow_placeholders"].get()
         state.domain = fields["domain"].get()
         state.mail_fail_on = fields["mail_fail_on"].get()
+        state.web_url = fields["web_url"].get()
+        state.web_no_ct = flags["web_no_ct"].get()
+        state.web_no_cve = flags["web_no_cve"].get()
         state.scope_file = fields["scope_file"].get()
         state.scope_target = fields["scope_target"].get()
         state.deps_path = fields["deps_path"].get()

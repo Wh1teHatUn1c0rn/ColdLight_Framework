@@ -49,6 +49,7 @@ python coldlight.py doctor              # will any of this work on this box?
 python coldlight.py scan code .         # insecure patterns + leaked secrets
 python coldlight.py scan deps .         # dependencies vs OSV.dev + CISA KEV
 python coldlight.py mail audit example.com   # can someone spoof this domain?
+python coldlight.py web audit https://example.com   # headers, TLS, subdomains
 ```
 
 `coldlight doctor` is the one to run first: it reports which commands will
@@ -63,6 +64,7 @@ Security policy, and the list of things this tool will never do, are in
 | File | Purpose |
 |------|---------|
 | `coldlight.py` | **The CLI.** `new` / `validate` / `build` — drives everything. |
+| `coldlight_web.py` | Web-surface posture: response headers, cookie flags, TLS versions, the certificate, the HTTP-to-HTTPS redirect, security.txt, and Certificate Transparency (powers `web audit`). |
 | `coldlight_gui.py` | The console: the campaign sequence plus the assessment and vulnerability tabs, in a window, driving the CLI as a child process (powers `coldlight gui`). |
 | `build_gui.py` | Freezes the console into `dist/coldlight-gui.exe`, with the single-file bundle embedded so it can still build payloads. |
 | `coldlight_config.py` | Campaign config schema, loading, and validation (shared by CLI + payload). |
@@ -100,6 +102,58 @@ Security policy, and the list of things this tool will never do, are in
 | `.github/workflows/ci.yml` | Tests on Windows + Linux × Python 3.11–3.13, a self-scan, and a wheel-install check. |
 | `CHANGELOG.md` | Release notes, including the bugs found and fixed along the way. |
 | `.gitignore` | Excludes campaign results (they contain PII) and signing material; **keeps** `.coldlight/baseline.json`, which is meant to be reviewed. |
+
+## Web-surface posture
+
+`mail audit` was the only command that took a bare domain, so a domain got
+DNS-depth coverage and nothing else. This is the rest of it:
+
+```bash
+python coldlight.py web audit https://example.com --verbose
+python coldlight.py web audit example.com --no-ct --no-cve --fail-on high
+```
+
+| group | what it reads |
+| --- | --- |
+| **Headers** | CSP (absent, or carrying `'unsafe-inline'`), HSTS and its max-age, nosniff, framing via X-Frame-Options *or* CSP `frame-ancestors`, Referrer-Policy, Permissions-Policy |
+| **Cookies** | Secure, HttpOnly and SameSite, judged per cookie |
+| **TLS** | which protocol versions are still accepted, the certificate's issuer, expiry and whether its names cover the host |
+| **Paths** | the HTTP-to-HTTPS redirect, and `/.well-known/security.txt` |
+| **Surface** | every subdomain in Certificate Transparency |
+
+**It observes; it does not probe.** Every request is one a browser makes on an
+ordinary visit, plus one lookup in a public log. No payloads, no parameter
+fuzzing, no directory guessing, no port scanning. A finding is "this control
+is absent or weak", never "I got in".
+
+### Two rules shape most of the output
+
+**Inconclusive is not clean.** A server that discloses no version cannot be
+cross-referenced against NVD, and saying nothing would read as "no known
+vulnerabilities" — so it is reported as undetermined, with the reason:
+
+```
+INFO  [SOFTWARE] No CVE list for Vercel
+      no version is disclosed, so nothing can be cross-referenced -- this is
+      not evidence that it is current
+```
+
+The same applies to a protocol version the local OpenSSL refuses to speak.
+That says something about *this machine*, not about the server, so it is
+recorded as untestable rather than as refused.
+
+**Verification is never weakened to learn more.** What is wrong with a bad
+certificate is read out of the verification error, not by reconnecting with
+checks turned off — `coldlight_trust` has no switch for that, and this module
+does not add one. Less detail, and the right trade.
+
+### `--no-ct` and `--no-cve`
+
+Both extras are on by default because both are usually wanted. Skip the
+Certificate Transparency lookup when you would rather not query a third-party
+log; skip the NVD cross-reference when offline, or to stay under its rate
+limit.
+
 
 ## The console
 
