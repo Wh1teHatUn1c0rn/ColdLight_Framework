@@ -820,3 +820,66 @@ def test_the_web_opt_outs_are_passed_only_when_ticked():
                            _state(web_no_ct=True, web_no_cve=True), _usable())
     assert "--no-ct" not in plain and "--no-cve" not in plain
     assert "--no-ct" in skipped and "--no-cve" in skipped
+
+
+# ---------------------------------------------------------------------------
+# Words a reader need not already know
+# ---------------------------------------------------------------------------
+
+def test_every_step_says_where_its_inputs_come_from():
+    """A guide per step, because the window used to assume its reader already
+    knew. These are short, so the floor is low -- what matters is that none
+    is empty."""
+    missing = [s.key for s in gui.STEPS if len(s.guide.strip()) < 40]
+    assert not missing, missing
+
+
+def test_the_window_answers_where_the_reporting_password_comes_from():
+    """The question that prompted this: nothing in the window said where an
+    ingest token comes from, and the answer was only in a comment inside
+    campaign.toml. It has to be findable from the screen that asks for it."""
+    guide = gui.STEPS_BY_KEY["serve"].guide
+    assert "secrets.token_urlsafe" in guide, "say how to make one"
+    assert "campaign.toml" in guide, "say where it has to be pasted"
+    assert "16 characters" in guide, "say the minimum length"
+    assert "must differ" in guide, "say the two cannot be the same"
+    assert "public once the sticks are out" in guide, "say what it is worth"
+
+
+def test_the_build_guide_points_at_the_button_that_finds_a_python():
+    guide = gui.STEPS_BY_KEY["build"].guide
+    assert "PyInstaller" in guide
+    assert "Find a Python" in guide
+
+
+def test_the_email_guide_heads_off_the_url_mistake():
+    """The refusal exists; the guide should mean you never hit it."""
+    guide = gui.STEPS_BY_KEY["mail"].guide
+    assert "not a web address" in guide
+    assert "www." in guide
+
+
+def test_no_label_is_a_flag_or_a_filename():
+    """A label with --stage-config or campaign.toml in it is documentation for
+    somebody who already knows. The explanation belongs in the guide, where
+    there is room for a sentence."""
+    for step in gui.STEPS:
+        assert "--" not in step.label, step.key
+        assert ".toml" not in step.label and ".py" not in step.label, step.key
+    for tab in gui.TABS:
+        assert "--" not in tab.label, tab.key
+
+
+def test_the_campaign_tabs_are_numbered_in_order():
+    """They are a sequence, so the window says so -- somebody who has not
+    read the README should be able to tell what comes next."""
+    labels = [t.label for t in gui.TABS if t.key.startswith("campaign_")]
+    assert [label.split(".")[0] for label in labels] == list("123456")
+
+
+def test_every_blurb_says_what_happens_not_what_it_is_called():
+    """Each one is a sentence or more, not a restatement of the button."""
+    for step in gui.STEPS:
+        assert len(step.blurb) > 80, step.key
+        assert step.blurb.rstrip().endswith("."), step.key
+        assert step.blurb.lower() != step.label.lower()

@@ -1611,3 +1611,68 @@ def test_the_inference_note_reaches_the_rendered_reports(tmp_path):
 
     assert "Advisory (inferred from the URL)" in markdown
     assert "Advisory (inferred from the URL)" in html
+
+
+# ---------------------------------------------------------------------------
+# A web audit as an engagement source
+# ---------------------------------------------------------------------------
+
+def _web_report(tmp_path, **kw):
+    data = {
+        "url": "https://example.com/",
+        "findings": [
+            {"check": "CSP", "severity": "MEDIUM",
+             "title": "No Content-Security-Policy",
+             "detail": "nothing constrains what the page may load",
+             "remediation": "send one",
+             "severity_source": "coldlight-judgement"},
+        ],
+        "software": [],
+        "subdomain_note": "",
+    }
+    data.update(kw)
+    path = tmp_path / "web.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_web_findings_load_under_their_own_category(tmp_path):
+    findings, _notes = eng.load_web_findings(_web_report(tmp_path))
+    assert [f.category for f in findings] == [eng.CATEGORY_WEB]
+    assert findings[0].severity == "MEDIUM"
+    assert findings[0].identifiers == ["CSP"]
+    assert findings[0].remediation == "send one"
+
+
+def test_the_limits_of_a_web_audit_are_carried_into_not_assessed(tmp_path):
+    """A report that loses "this was only observed, not tested" reads as
+    covering more than it did."""
+    _findings, notes = eng.load_web_findings(_web_report(tmp_path))
+    assert any("read, not probed" in note for note in notes)
+    assert any("not evidence" in note for note in notes)
+
+
+def test_software_that_could_not_be_identified_is_carried_over(tmp_path):
+    """The web module goes to trouble to record that a version was not
+    disclosed. Dropping that here would undo the point of recording it."""
+    report = _web_report(tmp_path, software=[
+        {"header": "server", "name": "Vercel", "version": "",
+         "cves": [], "inconclusive": "no version is disclosed"}])
+    _findings, notes = eng.load_web_findings(report)
+    assert any("not cross-referenced" in note for note in notes)
+    assert any("no version is disclosed" in note for note in notes)
+
+
+def test_a_failed_transparency_lookup_is_carried_over_as_unknown(tmp_path):
+    report = _web_report(tmp_path, subdomain_note="crt.sh timed out")
+    _findings, notes = eng.load_web_findings(report)
+    assert any("unknown rather than small" in note for note in notes)
+
+
+def test_a_web_report_reaches_the_assembled_report(tmp_path):
+    report = eng.build_report(
+        engagement=eng.Engagement(client="Acme"),
+        web_paths=[str(_web_report(tmp_path))])
+    assert any("Web surface audit" in source for source in report.sources)
+    assert any(f.category == eng.CATEGORY_WEB for f in report.findings)
+    assert report.not_assessed

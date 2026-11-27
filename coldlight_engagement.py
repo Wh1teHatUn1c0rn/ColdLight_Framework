@@ -149,6 +149,7 @@ GROUP_ROW_LIMIT = 40
 CATEGORY_DEPENDENCY = "Third-party dependencies"
 CATEGORY_CODE = "Source code"
 CATEGORY_EMAIL = "Email authentication"
+CATEGORY_WEB = "Web surface"
 CATEGORY_AWARENESS = "Security awareness"
 CATEGORY_AI = "AI/ML systems"
 CATEGORY_AI_RUNTIME = "AI runtime behaviour (observed)"
@@ -1047,6 +1048,60 @@ def load_ioc_findings(path: str | Path) -> tuple[list[Finding], list[str]]:
     return findings, notes
 
 
+def load_web_findings(path: str | Path) -> tuple[list[Finding], list[str]]:
+    """Findings from a `web audit` JSON report.
+
+    What this loader is careful about is the notes. The web module records
+    two kinds of "not determined" on purpose -- software whose version was
+    not disclosed, and a Certificate Transparency lookup that failed -- and
+    both arrive here as findings of severity INFO. Dropping them into the
+    finding list alone would bury them; they are also lifted into
+    not_assessed, because a report that loses "nobody could tell" reads as a
+    report that checked and found nothing.
+    """
+    data = _load_json(path)
+    out: list[Finding] = []
+
+    for entry in data.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        check = str(entry.get("check", "") or "web")
+        out.append(Finding(
+            title=str(entry.get("title", "") or check),
+            severity=normalise_severity(str(entry.get("severity", ""))),
+            severity_source=str(entry.get("severity_source", "")
+                                or "coldlight-judgement"),
+            category=CATEGORY_WEB,
+            description=str(entry.get("detail", "") or ""),
+            remediation=str(entry.get("remediation", "") or ""),
+            identifiers=[check],
+            evidence=[str(data.get("url", "") or "")] if data.get("url") else [],
+        ))
+
+    notes: list[str] = []
+    url = str(data.get("url", "") or "")
+    if url:
+        notes.append(
+            f"Web posture of {url} was read, not probed: response headers, "
+            f"cookie flags, TLS versions, the certificate, the HTTP redirect "
+            f"and two well-known paths. No parameter, form or path was "
+            f"tested, so absence of a finding is not evidence that the "
+            f"application is sound."
+        )
+    for item in data.get("software") or []:
+        if isinstance(item, dict) and item.get("inconclusive"):
+            notes.append(
+                f"Software behind {item.get('header', 'a response header')} "
+                f"was not cross-referenced: {item['inconclusive']}."
+            )
+    if data.get("subdomain_note"):
+        notes.append(
+            f"{data['subdomain_note']} -- the set of exposed hostnames is "
+            f"therefore unknown rather than small."
+        )
+    return out, notes
+
+
 def load_mail_findings(path: str | Path) -> tuple[list[Finding], MailSummary,
                                                   list[str]]:
     """Findings and a summary from a `mail audit` JSON report."""
@@ -1317,7 +1372,7 @@ def group_dependency_findings(findings: list[Finding]) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 def build_report(*, engagement: Engagement,
-                 vuln_paths=(), code_paths=(), mail_paths=(),
+                 vuln_paths=(), code_paths=(), mail_paths=(), web_paths=(),
                  ai_paths=(), probe_paths=(), history_paths=(),
                  ioc_paths=(),
                  hits_db: str | None = None, vex_path: str | None = None,
@@ -1370,6 +1425,12 @@ def build_report(*, engagement: Engagement,
         collected.extend(findings)
         report.not_assessed.extend(notes)
         report.sources.append(f"Known-tool indicator scan: {path}")
+
+    for path in web_paths or ():
+        findings, notes = load_web_findings(path)
+        collected.extend(findings)
+        report.not_assessed.extend(notes)
+        report.sources.append(f"Web surface audit: {path}")
 
     for path in mail_paths or ():
         findings, summary, notes = load_mail_findings(path)

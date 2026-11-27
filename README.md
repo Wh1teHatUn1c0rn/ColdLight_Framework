@@ -121,6 +121,14 @@ python coldlight.py web audit example.com --no-ct --no-cve --fail-on high
 | **Paths** | the HTTP-to-HTTPS redirect, and `/.well-known/security.txt` |
 | **Surface** | every subdomain in Certificate Transparency |
 
+Feed the result into a report with `engagement --web web.json`. Its findings
+arrive under a *Web surface* heading, and the three things the audit could
+not determine — that it observed rather than tested, software whose version
+was not disclosed, and a Certificate Transparency lookup that failed — are
+carried into the report's **not assessed** section rather than dropped. A
+report that loses "nobody could tell" reads as a report that checked and
+found nothing.
+
 **It observes; it does not probe.** Every request is one a browser makes on an
 ordinary visit, plus one lookup in a public log. No payloads, no parameter
 fuzzing, no directory guessing, no port scanning. A finding is "this control
@@ -206,8 +214,35 @@ findings come from OSV.dev, NVD and CISA KEV. Wiring one into the other would
 imply a mapping that does not exist.
 
 Each tab runs the CLI as a child process and **prints the exact command
-first**, with the tokens masked, so the window is a way into the tool rather
-than a layer over it.
+first**, with the passwords hidden, so the window is a way into the tool
+rather than a layer over it.
+
+### Written for somebody who has not read this README
+
+The window is the one place in the project that has to work for a reader who
+is not going to learn the vocabulary first — a manager watching over a
+shoulder, or whoever has to run the test next quarter. So every step carries
+three separate pieces of text:
+
+| | answers |
+| --- | --- |
+| the button | what it does |
+| the paragraph under it | what happens, and why it matters |
+| **Where to get this** | where the values in the boxes come from |
+
+That third one exists because of a real gap: nothing in the window said where
+an *ingest token* comes from, and the answer lived only in a comment inside
+`campaign.toml`. It now sits under the boxes that ask for it, calls the two
+secrets a **reporting password** and a **viewing password**, says which one
+ends up on every USB stick, and gives the command that generates one.
+
+The campaign tabs are numbered `1.` to `6.` because they are a sequence, and
+a reader should be able to tell what comes next without being told. Labels
+carry no flags and no filenames — `--stage-config` is documentation for
+somebody who already knows, so the explanation goes in the guide where there
+is room for a sentence. Tests hold all of that: a guide that empties, a flag
+that creeps back into a label, or a blurb that shrinks to restating its own
+button all fail the build.
 
 Three of the refusals are there because the tool invites the mistake:
 

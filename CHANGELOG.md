@@ -124,6 +124,52 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **`engagement --web`, so a web audit reaches the report.** Findings arrive
+  under a Web surface heading. What the loader is careful about is the notes:
+  the three things a web audit could not determine — that it observed rather
+  than tested, software whose version was not disclosed, and a Certificate
+  Transparency lookup that failed — are lifted into **not assessed** rather
+  than left as INFO findings among the rest. The web module goes to trouble
+  to record those; dropping them here would have undone the point of
+  recording them.
+
+- **The console is written for somebody who has not read the README.** It is
+  the one part of the project that has to work for a reader who will not
+  learn the vocabulary first — a manager watching over a shoulder, or
+  whoever runs the test next quarter. "Scaffold campaigns/<name>/campaign.toml
+  from the template" told a reader who already knew exactly what they already
+  knew.
+
+  Every step now carries three separate pieces of text, because they answer
+  three different questions: the button says what it does, the paragraph says
+  what happens and why it matters, and a new **Where to get this** block says
+  where the values in the boxes come from.
+
+  That third one exists because of a real gap. Nothing in the window said
+  where an ingest token comes from — the answer was only in a comment inside
+  campaign.toml, which is not where somebody staring at an empty box is
+  looking. The guide now calls the two secrets a reporting password and a
+  viewing password, says which one ends up on every stick and is therefore
+  public once they are out, gives the command that generates one, says to
+  paste the same value into campaign.toml BEFORE the build because it is
+  compiled in, and states the minimum length.
+
+  `mail audit` is now "Can someone send fake email as you?", `web audit` is
+  "How exposed is your website?", `scan deps` is "Out-of-date software with
+  known problems" and the KEV catalogue is "What attackers are using right
+  now". The campaign tabs are numbered 1 to 6, because they are a sequence
+  and a reader should be able to tell what comes next. Labels carry no flags
+  and no filenames: --stage-config is documentation for somebody who already
+  knows, so the explanation moved to the guide where a sentence fits.
+
+  Prose cannot be asserted into being clear, so the tests pin the parts that
+  can be checked and that actually went wrong: every step has a guide of real
+  length, the reporting-password guide names the generator command and the
+  file to paste it into, no label contains a flag or a filename, and the
+  campaign tabs are numbered in order. Probes confirm each of those fails when
+  undone — otherwise the rewrite has nothing holding it and the next edit
+  reverses it quietly.
+
 - **`web audit`: the part of a domain that `mail audit` never looked at.**
   Response headers and cookie flags, which TLS versions are still accepted
   and what the certificate says, the HTTP-to-HTTPS redirect, security.txt,

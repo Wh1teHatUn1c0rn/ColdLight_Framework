@@ -1505,6 +1505,7 @@ def cmd_engagement(args: argparse.Namespace) -> int:
             vuln_paths=args.vuln or (),
             code_paths=args.code or (),
             mail_paths=args.mail or (),
+            web_paths=args.web or (),
             ai_paths=args.ai or (),
             probe_paths=args.probe or (),
             history_paths=args.history or (),
@@ -2221,6 +2222,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="a `scan deps`/`scan sbom` --json report (repeatable)")
     p_eng.add_argument("--code", action="append", default=None, metavar="JSON",
                        help="a `scan code` --json report (repeatable)")
+    p_eng.add_argument("--web", action="append", default=None, metavar="JSON",
+                       help="a `web audit` --json report (repeatable)")
     p_eng.add_argument("--mail", action="append", default=None, metavar="JSON",
                        help="a `mail audit` --json report (repeatable)")
     p_eng.add_argument("--ai", action="append", default=None, metavar="JSON",

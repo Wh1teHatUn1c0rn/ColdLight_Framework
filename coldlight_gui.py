@@ -82,10 +82,22 @@ def is_frozen() -> bool:
 
 @dataclass(frozen=True)
 class Step:
-    """One action, and what has to be true before it can run."""
+    """One action: what it does, why it matters, and where its inputs come from.
+
+    Three pieces of text rather than one, because they answer three different
+    people's questions. `label` is what the button does. `blurb` is what
+    happens and why it matters, for somebody deciding whether to run it --
+    which includes a manager reading over a shoulder. `guide` is where the
+    values come from, for whoever has to fill the boxes in.
+
+    Keeping `guide` separate is what stopped the window assuming its reader
+    already knew. "Where do I get an ingest token" has an answer; it was just
+    never written down anywhere a person running this would look.
+    """
     key: str
     label: str
     blurb: str
+    guide: str = ""
     needs_config: bool = False
     needs_python: bool = False
     long_running: bool = False      # serve blocks until stopped
@@ -111,87 +123,176 @@ class Tab:
 
 STEPS: tuple[Step, ...] = (
     # --- the campaign ----------------------------------------------------
-    Step("new", "Create a campaign",
-         "Scaffold campaigns/<name>/campaign.toml from the template. "
-         "Edit it afterwards -- the placeholders are refused on purpose."),
-    Step("validate", "Check the config",
-         "Run every validation the build runs, and nothing else. Safe to "
-         "repeat while you edit.",
+    Step("new", "Set up a new test",
+         "Creates the settings file for one awareness test. You fill in who "
+         "authorised it, which organisation it is for, and what the training "
+         "message says. Nothing is built or sent at this stage.",
+         "Pick a short name with no spaces, such as acme-q1. A folder of that "
+         "name appears under campaigns/, with a campaign.toml inside for you "
+         "to edit."),
+    Step("validate", "Check the settings",
+         "Reads the settings file and lists anything missing or wrong, "
+         "without building anything. Safe to run as often as you like while "
+         "you edit. The test will not build until this is clean.",
+         "Choose the campaign.toml the previous step made, using Browse at "
+         "the top of this window.",
          needs_config=True),
-    Step("build", "Compile and stage",
-         "Validate, compile the payload, and lay out the USB contents. "
-         "Needs a Python with PyInstaller.",
+    Step("build", "Make the USB files",
+         "Builds the harmless program that goes on the USB sticks, and lays "
+         "out the files to copy onto each one. The program shows a training "
+         "message and writes a line to your log. It installs nothing, "
+         "changes nothing on the machine, and leaves no way back in.",
+         "Needs a Python with PyInstaller installed. Press Find a Python and "
+         "the window will say which one it found, or exactly what to install. "
+         "If you are using a reporting password, put it in campaign.toml "
+         "BEFORE this step -- it gets built into the program.",
          needs_config=True, needs_python=True),
-    Step("qr", "QR poster",
-         "Render a poster pointing at the landing page, for the QR vector.",
+    Step("qr", "Make a QR poster",
+         "Creates a printable poster with a QR code on it. Anyone who scans "
+         "it lands on the same training page, which is how the test reaches "
+         "people who never pick up a USB stick.",
+         "Collector address is where your results server will be reachable "
+         "from a phone, for example https://awareness.yourcompany.com. "
+         "Campaign id is any short label you will recognise in the results, "
+         "like reception-poster.",
          needs_config=True),
-    Step("serve", "Collect hits",
-         "Run the collection server and the dashboard. Two tokens: one the "
-         "payload reports with, one you read results with.",
+    Step("serve", "Collect the results",
+         "Starts a small server on this machine that records who ran the "
+         "program, and a page where you can watch results arrive. Leave it "
+         "running for as long as the test does.",
+         "Two passwords, doing two different jobs.\n"
+         "  Reporting password -- goes inside the program on every stick, so "
+         "treat it as public once the sticks are out. It can only submit "
+         "results, never read them.\n"
+         "  Viewing password -- yours. It opens the results page. Leave it "
+         "empty and one is generated and printed here when the server "
+         "starts.\n"
+         "Make a reporting password by running:  python -c \"import secrets; "
+         "print(secrets.token_urlsafe(24))\"  then paste the SAME value into "
+         "campaign.toml under [collector] token before Make the USB files. "
+         "It must be at least 16 characters, and the two passwords must "
+         "differ.",
          long_running=True),
-    Step("report", "Read results",
-         "Summarise what has come in, optionally to CSV."),
+    Step("report", "Read the results",
+         "Summarises what has come in: how many people ran the program, from "
+         "how many machines, and by which route. Optionally writes a "
+         "spreadsheet you can open in Excel.",
+         "Results file is the one the collecting step wrote, hits.db unless "
+         "you changed it."),
 
-    # --- the assessment side ---------------------------------------------
-    Step("mail", "Email posture",
-         "Can somebody send mail as this domain? SPF, DKIM, DMARC, MTA-STS "
-         "and DNSSEC, over public DNS. Nothing is sent to the domain's mail "
-         "servers."),
-    Step("web", "Web posture",
-         "Headers, cookie flags, TLS versions, the certificate, the "
-         "HTTP-to-HTTPS redirect, security.txt, and the subdomains in "
-         "Certificate Transparency. Observes only -- nothing is probed."),
-    Step("scope_init", "Authorization template",
-         "Write a commented scope file to fill in. It is refused until the "
-         "placeholder authorization reference is replaced."),
-    Step("scope_check", "Check the authorization",
-         "Validate the scope file: a real reference, a window that includes "
-         "today, and targets that parse."),
-    Step("scope_target", "Is this target in scope?",
-         "Ask the scope file about one URL. Exclusions win over targets, and "
-         "anything unlisted is refused."),
+    # --- exposure ---------------------------------------------------------
+    Step("mail", "Can someone send fake email as you?",
+         "Checks whether your domain tells the world who is allowed to send "
+         "email for it. Without those records anyone can send mail that "
+         "looks like it came from your organisation, and the recipient's mail "
+         "system has no way to tell. This is the single most common way a "
+         "phishing email gets taken seriously.",
+         "Enter the domain on its own -- yourcompany.com, not a web address. "
+         "Use the domain your email addresses end with, which is usually not "
+         "the www. one. Nothing is sent to your mail servers: this reads "
+         "public DNS records."),
+    Step("web", "How exposed is your website?",
+         "Reads what a visitor's browser can see: whether the site asks "
+         "browsers to protect it, whether its certificate is sound and not "
+         "about to expire, whether outdated insecure connections are still "
+         "accepted, and which other addresses exist on your domain. Nothing "
+         "is attacked -- this is a visit, not a test.",
+         "Paste the address you would type into a browser, for example "
+         "https://yourcompany.com. The two tick boxes turn off the optional "
+         "extras: looking up other addresses on your domain in a public "
+         "certificate log, and checking named software against the public "
+         "vulnerability database."),
+    Step("scope_init", "Start a permission record",
+         "Creates a file recording who authorised this work, which systems "
+         "it covers, and between which dates. Anything that touches a system "
+         "actively is refused until this is filled in properly -- the "
+         "placeholder text in the template is rejected on purpose.",
+         "Name the file something you will keep, such as "
+         "permission-acme-q1.toml. Then open it and replace every CHANGE-ME: "
+         "the authorisation reference is whatever your ticket, email or "
+         "contract is called."),
+    Step("scope_check", "Check the permission record",
+         "Confirms the permission file is complete: a real authorisation "
+         "reference, dates that include today, and systems listed in a form "
+         "the tool understands.",
+         "Choose the file you created. Dates are compared in UTC, so a "
+         "permission starting today may read as starting tomorrow if you are "
+         "ahead of UTC."),
+    Step("scope_target", "Is this system covered?",
+         "Asks the permission file about one address, and answers yes or no "
+         "with the reason. Exclusions always win, and anything not listed is "
+         "refused -- you opt systems in, never out.",
+         "Paste the full address you are about to test, including https://."),
 
-    # --- vulnerabilities --------------------------------------------------
-    Step("code", "Your source code",
-         "Static analysis of a directory: insecure patterns and leaked "
-         "secrets, each mapped to a CWE. Reads files, runs nothing."),
-    Step("engagement", "One report",
-         "Assemble every findings file in the reports folder into a single "
-         "report -- HTML to read, Markdown to paste, JSON to process."),
-    Step("deps", "In your project",
-         "Read the dependency manifests and check every version against "
-         "OSV.dev and CISA KEV. Reports the fixed versions, so this is the "
-         "one that tells you what to upgrade."),
-    Step("cve", "One CVE",
-         "Look up a single CVE in NVD, cross-referenced against CISA KEV, "
-         "EPSS and Exploit-DB."),
-    Step("vulns", "Search by product",
-         "Keyword-search NVD for a product. Tick exploited-only to see just "
-         "the ones being used in the wild."),
-    Step("kev", "Exploited in the wild",
-         "The CISA Known Exploited Vulnerabilities catalogue, with the "
-         "federal remediation due dates. Cached for 24 hours."),
+    # --- known problems ---------------------------------------------------
+    Step("code", "Risky patterns and leaked passwords in your code",
+         "Reads your source files for patterns that commonly cause security "
+         "problems, and for passwords or keys somebody left in the code. It "
+         "reads only -- nothing in your project is run.",
+         "Point it at the folder your project lives in. If you keep "
+         "deliberately insecure examples in a tests folder, expect those to "
+         "be reported too."),
+    Step("engagement", "Put everything into one report",
+         "Collects every check you have run into a single document you can "
+         "hand to someone: what was found, how serious it is, where it is, "
+         "and what to do about it. It also states what was NOT examined, so "
+         "the report cannot be read as covering more than it did.",
+         "Run at least one check above first. HTML is for reading in a "
+         "browser, Markdown for pasting into a document, JSON for other "
+         "tools. It appears in the reports folder set at the top of this "
+         "window."),
+    Step("deps", "Out-of-date software with known problems",
+         "Reads the list of third-party components your project uses and "
+         "checks every version against public vulnerability databases. This "
+         "is the one that tells you what to upgrade, because it reports the "
+         "version that fixes each problem and flags anything attackers are "
+         "known to be exploiting.",
+         "Point it at the folder containing your project -- the one with a "
+         "package.json, requirements.txt, go.mod or similar in it. Your code "
+         "is not sent anywhere; only package names and version numbers are "
+         "looked up."),
+    Step("cve", "Look up one advisory",
+         "Looks up a single published security advisory and tells you how "
+         "serious it is, whether attackers are known to be using it, and "
+         "whether a working exploit is public.",
+         "An advisory number looks like CVE-2021-44228. You will usually have "
+         "been given one by a vendor notice, a news story or an auditor."),
+    Step("vulns", "Search for problems in a product",
+         "Searches the public vulnerability database by product name, for "
+         "when you want to know what is known about something you run.",
+         "Type the product, for example apache struts or next.js. Tick the "
+         "box to see only the problems attackers are actively using."),
+    Step("kev", "What attackers are using right now",
+         "The US government's list of vulnerabilities being actively "
+         "exploited, with the dates federal agencies are required to fix them "
+         "by. A sensible place to start when deciding what to do first.",
+         "Leave the filter empty to see the whole list, or type a vendor or "
+         "product name to narrow it."),
 )
 
 STEPS_BY_KEY = {step.key: step for step in STEPS}
 
 TABS: tuple[Tab, ...] = (
-    Tab("campaign_new", "Create", STEPS_BY_KEY["new"].blurb, ("new",)),
-    Tab("campaign_check", "Check", STEPS_BY_KEY["validate"].blurb,
+    Tab("campaign_new", "1. Set up", STEPS_BY_KEY["new"].blurb, ("new",)),
+    Tab("campaign_check", "2. Check", STEPS_BY_KEY["validate"].blurb,
         ("validate",)),
-    Tab("campaign_build", "Build", STEPS_BY_KEY["build"].blurb, ("build",)),
-    Tab("campaign_qr", "QR", STEPS_BY_KEY["qr"].blurb, ("qr",)),
-    Tab("campaign_serve", "Collect", STEPS_BY_KEY["serve"].blurb, ("serve",)),
-    Tab("campaign_report", "Results", STEPS_BY_KEY["report"].blurb,
+    Tab("campaign_build", "3. Make the USB", STEPS_BY_KEY["build"].blurb,
+        ("build",)),
+    Tab("campaign_qr", "4. QR poster", STEPS_BY_KEY["qr"].blurb, ("qr",)),
+    Tab("campaign_serve", "5. Collect", STEPS_BY_KEY["serve"].blurb,
+        ("serve",)),
+    Tab("campaign_report", "6. Results", STEPS_BY_KEY["report"].blurb,
         ("report",)),
-    Tab("assessment", "Assessment",
-        "Posture and authorization. Everything here is passive: public DNS, "
-        "a published policy file, and a local text file.",
+    Tab("assessment", "Exposure",
+        "What somebody outside your organisation can see and take advantage "
+        "of, and the written permission that has to be in place before "
+        "anything active is run. Everything here reads public records or "
+        "makes an ordinary visit -- nothing is attacked.",
         ("mail", "web", "scope_init", "scope_check", "scope_target")),
-    Tab("vulns", "Vulnerabilities",
-        "What is known to be broken, and what to upgrade to. Read-only "
-        "lookups against OSV.dev, NVD and CISA -- nothing is probed and no "
-        "exploit code is fetched or run.",
+    Tab("vulns", "Known problems",
+        "Software with publicly known security problems, and what to upgrade "
+        "to. These are lookups against public databases -- your code and your "
+        "systems are not touched, and no attack is attempted.",
         ("deps", "code", "engagement", "cve", "vulns", "kev")),
 )
 
@@ -831,7 +932,7 @@ def launch(argv: list[str] | None = None) -> int:
     top.pack(fill="x", padx=10, pady=(10, 4))
     top.columnconfigure(1, weight=1)
 
-    ttk.Label(top, text="Campaign config").grid(
+    ttk.Label(top, text="Settings file for this test").grid(
         row=0, column=0, sticky="e", padx=(0, 8), pady=2)
     cfg_var = tk.StringVar()
     ttk.Entry(top, textvariable=cfg_var).grid(row=0, column=1, sticky="we")
@@ -839,7 +940,7 @@ def launch(argv: list[str] | None = None) -> int:
     def pick_config():
         chosen = filedialog.askopenfilename(
             title="Choose campaign.toml",
-            filetypes=[("Campaign config", "*.toml"), ("All files", "*.*")])
+            filetypes=[("Settings file", "*.toml"), ("All files", "*.*")])
         if chosen:
             cfg_var.set(chosen)
 
@@ -849,7 +950,7 @@ def launch(argv: list[str] | None = None) -> int:
     # Up here rather than on a tab: both the Assessment and the
     # Vulnerabilities tabs write into it, and a setting on one tab that
     # changes another tab's behaviour is a setting nobody finds.
-    ttk.Label(top, text="Reports folder").grid(
+    ttk.Label(top, text="Where results are saved").grid(
         row=1, column=0, sticky="e", padx=(0, 8), pady=(6, 2))
     reports_var = tk.StringVar(value="reports")
     ttk.Entry(top, textvariable=reports_var).grid(
@@ -1031,28 +1132,46 @@ def launch(argv: list[str] | None = None) -> int:
     def go(step_key):
         return lambda: run_step(STEPS_BY_KEY[step_key])
 
+    def guide_for(parent, row, step_key, span=2):
+        """Where the values come from, under the controls that want them.
+
+        Shown rather than hidden behind a help button: the question it
+        answers ("where do I get this?") arrives while somebody is looking at
+        an empty box, and a help button is one click too many at that moment.
+        """
+        step = STEPS_BY_KEY[step_key]
+        if not step.guide:
+            return None
+        box = ttk.LabelFrame(parent, text="Where to get this", padding=8)
+        box.grid(row=row, column=0, columnspan=span, sticky="we",
+                 pady=(8, 0))
+        ttk.Label(box, text=step.guide, wraplength=720, justify="left",
+                  foreground="#444").pack(anchor="w")
+        return box
+
     # new
     f = tab_for("campaign_new")
-    add_field(f, 1, "Campaign name", "name")
-    ttk.Button(f, text="Create campaign",
+    add_field(f, 1, "Short name for this test", "name")
+    ttk.Button(f, text="Create the settings file",
                command=lambda: run_step(STEPS_BY_KEY["new"])).grid(
         row=2, column=1, sticky="w", pady=(10, 0))
+    guide_for(f, 3, "new")
 
     # validate
     f = tab_for("campaign_check")
-    ttk.Button(f, text="Check the config above",
+    ttk.Button(f, text="Check the settings above",
                command=lambda: run_step(STEPS_BY_KEY["validate"])).grid(
         row=1, column=1, sticky="w")
+    guide_for(f, 2, "validate")
 
     # build
     f = tab_for("campaign_build")
-    add_field(f, 1, "Output directory", "out_dir", "build")
-    add_flag(f, 2, "Payload shows a console window (debugging)",
+    add_field(f, 1, "Where to put the files", "out_dir", "build")
+    add_flag(f, 2, "Show a black console window when it runs (testing only)",
              "console_payload")
-    add_flag(f, 3, "Write the config onto the stick (--stage-config)",
+    add_flag(f, 3, "Also copy the settings file onto the stick",
              "stage_config")
-    add_flag(f, 4, "Allow placeholders -- LAB ONLY, skips the "
-                   "authorization check", "allow_placeholders")
+    add_flag(f, 4, "Build without checking who authorised this -- LAB USE ONLY", "allow_placeholders")
     ttk.Button(f, text="Compile and stage",
                command=lambda: run_step(STEPS_BY_KEY["build"])).grid(
         row=5, column=1, sticky="w", pady=(10, 0))
@@ -1068,89 +1187,87 @@ def launch(argv: list[str] | None = None) -> int:
                 say(f"    tried {entry}")
             say(f"    using: {interp[0].describe()}")
 
-    add_field(f, 7, "Use this Python instead (optional)", "python_override")
+    add_field(f, 7, "Use a particular Python (optional)", "python_override")
     ttk.Button(f, text="Find a Python", command=relocate_python).grid(
         row=8, column=1, sticky="w", pady=(4, 0))
+    guide_for(f, 9, "build")
 
     # qr
     f = tab_for("campaign_qr")
-    add_field(f, 1, "Collector base URL", "qr_base_url")
-    add_field(f, 2, "Campaign id", "qr_campaign")
-    add_field(f, 3, "Poster file", "qr_out", "poster.png")
-    ttk.Button(f, text="Render poster",
+    add_field(f, 1, "Collector address", "qr_base_url")
+    add_field(f, 2, "Label for this poster", "qr_campaign")
+    add_field(f, 3, "Save the poster as", "qr_out", "poster.png")
+    ttk.Button(f, text="Make the poster",
                command=lambda: run_step(STEPS_BY_KEY["qr"])).grid(
         row=4, column=1, sticky="w", pady=(10, 0))
+    guide_for(f, 5, "qr")
 
     # serve
     f = tab_for("campaign_serve")
-    add_field(f, 1, "Bind host", "host", "127.0.0.1")
+    add_field(f, 1, "Listen on", "host", "127.0.0.1")
     add_field(f, 2, "Port", "port", "8080", width=10)
-    add_field(f, 3, "Ingest token (ships on every stick)", "ingest_token",
+    add_field(f, 3, "Reporting password (goes on every stick)", "ingest_token",
               secret=True)
-    add_field(f, 4, "Dashboard token (reads results -- must differ)",
+    add_field(f, 4, "Viewing password (keep this private)",
               "admin_token", secret=True)
-    add_field(f, 5, "Hits database", "db", "hits.db")
-    ttk.Label(f, text="The ingest token is baked into the payload and can be "
-                      "recovered from any stick, so it must never be the one "
-                      "that reads results. Leave the dashboard token empty "
-                      "and the server generates one and prints it here.",
-              wraplength=820, justify="left", foreground="#555").grid(
-        row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    add_field(f, 5, "Results file", "db", "hits.db")
     btns = ttk.Frame(f)
-    btns.grid(row=7, column=1, sticky="w", pady=(10, 0))
+    btns.grid(row=6, column=1, sticky="w", pady=(10, 0))
     ttk.Button(btns, text="Start collecting",
                command=lambda: run_step(STEPS_BY_KEY["serve"])).pack(
         side="left", padx=(0, 8))
     ttk.Button(btns, text="Stop", command=stop_running).pack(side="left")
+    guide_for(f, 7, "serve")
 
     # report
     f = tab_for("campaign_report")
-    add_field(f, 1, "Hits database", "report_db", "hits.db")
-    add_field(f, 2, "Also write CSV (optional)", "csv_out")
-    ttk.Button(f, text="Summarise", command=go("report")).grid(
+    add_field(f, 1, "Results file", "report_db", "hits.db")
+    add_field(f, 2, "Also save a spreadsheet (optional)", "csv_out")
+    ttk.Button(f, text="Summarise the results", command=go("report")).grid(
         row=3, column=1, sticky="w", pady=(10, 0))
+    guide_for(f, 4, "report")
 
     # --- assessment ------------------------------------------------------
     f = tab_for("assessment")
 
-    box = section(f, 1, "Email spoofing posture")
+    box = section(f, 1, "Can someone send fake email as you?")
     ttk.Label(box, text=STEPS_BY_KEY["mail"].blurb, wraplength=760,
               justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-    add_field(box, 1, "Domain (not a URL)", "domain")
-    add_choice(box, 2, "Fail at or above", "mail_fail_on", SEVERITIES, "high")
-    ttk.Button(box, text="Audit the domain", command=go("mail")).grid(
+    add_field(box, 1, "Email domain", "domain")
+    add_choice(box, 2, "Count as a failure from", "mail_fail_on", SEVERITIES, "high")
+    ttk.Button(box, text="Check the domain", command=go("mail")).grid(
         row=3, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 4, "mail")
 
-    box = section(f, 2, "Web posture")
+    box = section(f, 2, "How exposed is your website?")
     ttk.Label(box, text=STEPS_BY_KEY["web"].blurb, wraplength=760,
               justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-    add_field(box, 1, "URL", "web_url", width=38)
-    add_flag(box, 2, "Skip the Certificate Transparency lookup (third-party "
-                     "log)", "web_no_ct")
-    add_flag(box, 3, "Skip the NVD cross-reference (offline, or its rate "
-                     "limit)", "web_no_cve")
+    add_field(box, 1, "Website address", "web_url", width=38)
+    add_flag(box, 2, "Skip looking up other addresses on your domain", "web_no_ct")
+    add_flag(box, 3, "Skip checking named software for known problems", "web_no_cve")
     ttk.Label(box, text="Writes web.json to the reports folder as evidence. "
                         "One report cannot fold it in yet -- engagement has "
                         "no --web input.",
               wraplength=760, justify="left", foreground="#555").grid(
         row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
-    ttk.Button(box, text="Read the site's posture", command=go("web")).grid(
+    ttk.Button(box, text="Check the website", command=go("web")).grid(
         row=5, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 6, "web")
 
-    box = section(f, 3, "Authorization scope")
+    box = section(f, 3, "Written permission")
     ttk.Label(box, text="Nothing active runs without this. The template is "
                         "refused until you replace the placeholder reference, "
                         "and dates are compared in UTC.",
               wraplength=760, justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-    add_field(box, 1, "Scope file", "scope_file", "scope.toml", width=38)
+    add_field(box, 1, "Permission file", "scope_file", "scope.toml", width=38)
 
     def pick_scope():
         chosen = filedialog.askopenfilename(
             title="Choose a scope file",
-            filetypes=[("Scope file", "*.toml"), ("All files", "*.*")])
+            filetypes=[("Permission file", "*.toml"), ("All files", "*.*")])
         if chosen:
             fields["scope_file"].set(chosen)
 
@@ -1158,22 +1275,23 @@ def launch(argv: list[str] | None = None) -> int:
         row=1, column=2, sticky="w", padx=(8, 0))
     row = ttk.Frame(box)
     row.grid(row=2, column=1, sticky="w", pady=(6, 0))
-    ttk.Button(row, text="Create template",
+    ttk.Button(row, text="Create the file",
                command=go("scope_init")).pack(side="left", padx=(0, 8))
-    ttk.Button(row, text="Validate it",
+    ttk.Button(row, text="Check it",
                command=go("scope_check")).pack(side="left")
-    add_field(box, 3, "Ask about this URL", "scope_target", width=38)
-    ttk.Button(box, text="Is it in scope?", command=go("scope_target")).grid(
+    add_field(box, 3, "Address to check", "scope_target", width=38)
+    ttk.Button(box, text="Is it covered?", command=go("scope_target")).grid(
         row=4, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 5, "scope_init", span=3)
 
     # --- vulnerabilities -------------------------------------------------
     f = tab_for("vulns")
 
-    box = section(f, 1, "In your project -- what to upgrade")
+    box = section(f, 1, "Out-of-date software with known problems")
     ttk.Label(box, text=STEPS_BY_KEY["deps"].blurb, wraplength=760,
               justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-    add_field(box, 1, "Directory", "deps_path", ".", width=38)
+    add_field(box, 1, "Project folder", "deps_path", ".", width=38)
 
     def pick_deps():
         chosen = filedialog.askdirectory(title="Choose a project directory")
@@ -1182,17 +1300,19 @@ def launch(argv: list[str] | None = None) -> int:
 
     ttk.Button(box, text="Browse...", command=pick_deps).grid(
         row=1, column=2, sticky="w", padx=(8, 0))
-    add_choice(box, 2, "Fail at or above", "deps_fail_on", SEVERITIES, "high")
-    add_flag(box, 3, "Also fetch CVSS and CWE from NVD (slower, rate-limited)",
+    add_choice(box, 2, "Count as a failure from", "deps_fail_on", SEVERITIES, "high")
+    add_flag(box, 3, "Look up extra detail for each problem (slower)",
              "deps_enrich")
-    ttk.Button(box, text="Scan dependencies", command=go("deps")).grid(
+    ttk.Button(box, text="Check for known problems",
+               command=go("deps")).grid(
         row=4, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 5, "deps", span=3)
 
-    box = section(f, 2, "Your source code")
+    box = section(f, 2, "Risky patterns and leaked passwords")
     ttk.Label(box, text=STEPS_BY_KEY["code"].blurb, wraplength=760,
               justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-    add_field(box, 1, "Directory", "code_path", ".", width=38)
+    add_field(box, 1, "Project folder", "code_path", ".", width=38)
 
     def pick_code():
         chosen = filedialog.askdirectory(title="Choose a source directory")
@@ -1201,37 +1321,42 @@ def launch(argv: list[str] | None = None) -> int:
 
     ttk.Button(box, text="Browse...", command=pick_code).grid(
         row=1, column=2, sticky="w", padx=(8, 0))
-    ttk.Button(box, text="Analyse the code", command=go("code")).grid(
+    ttk.Button(box, text="Read through the code", command=go("code")).grid(
         row=2, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 3, "code", span=3)
 
-    box = section(f, 3, "One report, from everything scanned")
+    box = section(f, 3, "Put everything into one report")
     ttk.Label(box, text=STEPS_BY_KEY["engagement"].blurb, wraplength=760,
               justify="left", foreground="#555").grid(
         row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-    add_choice(box, 1, "Format", "report_format", REPORT_FORMATS, "html")
-    add_field(box, 2, "Write it to (optional)", "report_out", width=38)
-    ttk.Button(box, text="Assemble the report",
+    add_choice(box, 1, "Report format", "report_format", REPORT_FORMATS, "html")
+    add_field(box, 2, "Save it as (optional)", "report_out", width=38)
+    ttk.Button(box, text="Build the report",
                command=go("engagement")).grid(
         row=3, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 4, "engagement")
 
-    box = section(f, 4, "Look one up")
-    add_field(box, 0, "CVE id", "cve_id", width=24)
+    box = section(f, 4, "Look up one advisory")
+    add_field(box, 0, "Advisory number", "cve_id", width=24)
     ttk.Button(box, text="Look it up", command=go("cve")).grid(
         row=1, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 2, "cve")
 
-    box = section(f, 5, "Search a product")
-    add_field(box, 0, "Keywords", "vuln_query", width=38)
-    add_field(box, 1, "Most records", "vuln_limit", "20", width=10)
-    add_flag(box, 2, "Only ones known to be exploited in the wild",
+    box = section(f, 5, "Search for problems in a product")
+    add_field(box, 0, "Product or keyword", "vuln_query", width=38)
+    add_field(box, 1, "How many to show", "vuln_limit", "20", width=10)
+    add_flag(box, 2, "Only problems attackers are actively using",
              "vuln_kev_only")
-    ttk.Button(box, text="Search NVD", command=go("vulns")).grid(
+    ttk.Button(box, text="Search", command=go("vulns")).grid(
         row=3, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 4, "vulns")
 
-    box = section(f, 6, "Exploited in the wild (CISA KEV)")
-    add_field(box, 0, "Filter by vendor, product or CVE", "kev_search",
+    box = section(f, 6, "What attackers are using right now")
+    add_field(box, 0, "Filter (optional)", "kev_search",
               width=38)
-    ttk.Button(box, text="Show the catalogue", command=go("kev")).grid(
+    ttk.Button(box, text="Show the list", command=go("kev")).grid(
         row=1, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 2, "kev")
 
     def sync_state() -> None:
         """Copy the widgets into State. One direction, one place."""
@@ -1275,9 +1400,12 @@ def launch(argv: list[str] | None = None) -> int:
         state.report_format = fields["report_format"].get()
         state.report_out = fields["report_out"].get()
 
-    say("ColdLight campaign console.")
-    say("Every step runs the CLI as a child process and prints the exact "
-        "command first, with tokens masked.")
+    say("ColdLight console.")
+    say("Each step prints the exact command it is about to run, with any "
+        "passwords hidden, then the command's own output. Nothing happens "
+        "until you press a button.")
+    say("If a step cannot run yet it will say what is missing rather than "
+        "doing nothing.")
     say("")
     status.configure(
         text=("frozen build" if is_frozen() else f"source: {HERE}")
