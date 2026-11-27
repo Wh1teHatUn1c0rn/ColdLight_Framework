@@ -38,6 +38,7 @@ Python and every step goes through coldlight.py.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -81,7 +82,7 @@ def is_frozen() -> bool:
 
 @dataclass(frozen=True)
 class Step:
-    """One stage of a campaign, and what has to be true before it can run."""
+    """One action, and what has to be true before it can run."""
     key: str
     label: str
     blurb: str
@@ -90,7 +91,26 @@ class Step:
     long_running: bool = False      # serve blocks until stopped
 
 
+@dataclass(frozen=True)
+class Tab:
+    """One screen, and the steps that live on it.
+
+    Separate from Step because a screen is not an action: the authorization
+    screen runs three different commands against one file, and the build
+    screen has a second button that only looks for an interpreter. Declaring
+    the grouping rather than letting the order the view builds things in
+    imply it means a test can assert every step has exactly one home -- the
+    kind of thing that rots quietly when somebody adds a step and forgets
+    the window.
+    """
+    key: str
+    label: str
+    blurb: str
+    steps: tuple[str, ...]
+
+
 STEPS: tuple[Step, ...] = (
+    # --- the campaign ----------------------------------------------------
     Step("new", "Create a campaign",
          "Scaffold campaigns/<name>/campaign.toml from the template. "
          "Edit it afterwards -- the placeholders are refused on purpose."),
@@ -111,9 +131,67 @@ STEPS: tuple[Step, ...] = (
          long_running=True),
     Step("report", "Read results",
          "Summarise what has come in, optionally to CSV."),
+
+    # --- the assessment side ---------------------------------------------
+    Step("mail", "Email posture",
+         "Can somebody send mail as this domain? SPF, DKIM, DMARC, MTA-STS "
+         "and DNSSEC, over public DNS. Nothing is sent to the domain's mail "
+         "servers."),
+    Step("scope_init", "Authorization template",
+         "Write a commented scope file to fill in. It is refused until the "
+         "placeholder authorization reference is replaced."),
+    Step("scope_check", "Check the authorization",
+         "Validate the scope file: a real reference, a window that includes "
+         "today, and targets that parse."),
+    Step("scope_target", "Is this target in scope?",
+         "Ask the scope file about one URL. Exclusions win over targets, and "
+         "anything unlisted is refused."),
+
+    # --- vulnerabilities --------------------------------------------------
+    Step("code", "Your source code",
+         "Static analysis of a directory: insecure patterns and leaked "
+         "secrets, each mapped to a CWE. Reads files, runs nothing."),
+    Step("engagement", "One report",
+         "Assemble every findings file in the reports folder into a single "
+         "report -- HTML to read, Markdown to paste, JSON to process."),
+    Step("deps", "In your project",
+         "Read the dependency manifests and check every version against "
+         "OSV.dev and CISA KEV. Reports the fixed versions, so this is the "
+         "one that tells you what to upgrade."),
+    Step("cve", "One CVE",
+         "Look up a single CVE in NVD, cross-referenced against CISA KEV, "
+         "EPSS and Exploit-DB."),
+    Step("vulns", "Search by product",
+         "Keyword-search NVD for a product. Tick exploited-only to see just "
+         "the ones being used in the wild."),
+    Step("kev", "Exploited in the wild",
+         "The CISA Known Exploited Vulnerabilities catalogue, with the "
+         "federal remediation due dates. Cached for 24 hours."),
 )
 
 STEPS_BY_KEY = {step.key: step for step in STEPS}
+
+TABS: tuple[Tab, ...] = (
+    Tab("campaign_new", "Create", STEPS_BY_KEY["new"].blurb, ("new",)),
+    Tab("campaign_check", "Check", STEPS_BY_KEY["validate"].blurb,
+        ("validate",)),
+    Tab("campaign_build", "Build", STEPS_BY_KEY["build"].blurb, ("build",)),
+    Tab("campaign_qr", "QR", STEPS_BY_KEY["qr"].blurb, ("qr",)),
+    Tab("campaign_serve", "Collect", STEPS_BY_KEY["serve"].blurb, ("serve",)),
+    Tab("campaign_report", "Results", STEPS_BY_KEY["report"].blurb,
+        ("report",)),
+    Tab("assessment", "Assessment",
+        "Posture and authorization. Everything here is passive: public DNS, "
+        "a published policy file, and a local text file.",
+        ("mail", "scope_init", "scope_check", "scope_target")),
+    Tab("vulns", "Vulnerabilities",
+        "What is known to be broken, and what to upgrade to. Read-only "
+        "lookups against OSV.dev, NVD and CISA -- nothing is probed and no "
+        "exploit code is fetched or run.",
+        ("deps", "code", "engagement", "cve", "vulns", "kev")),
+)
+
+TABS_BY_KEY = {tab.key: tab for tab in TABS}
 
 
 # ---------------------------------------------------------------------------
@@ -276,10 +354,30 @@ class State:
     ingest_token: str = ""
     admin_token: str = ""
     csv_out: str = ""
+    report_db: str = "hits.db"
     stage_config: bool = False
     console_payload: bool = False
     allow_placeholders: bool = False
     python_override: str = ""
+    # assessment
+    domain: str = ""
+    mail_fail_on: str = "high"
+    scope_file: str = "scope.toml"
+    scope_target: str = ""
+    # vulnerabilities
+    deps_path: str = "."
+    deps_fail_on: str = "high"
+    deps_enrich: bool = False
+    cve_id: str = ""
+    vuln_query: str = ""
+    vuln_limit: str = "20"
+    vuln_kev_only: bool = False
+    kev_search: str = ""
+    code_path: str = "."
+    # reports
+    reports_dir: str = "reports"
+    report_format: str = "html"
+    report_out: str = ""
 
 
 class MissingRunner(RuntimeError):
@@ -364,9 +462,137 @@ def blockers(step: Step, state: State, interp: Interpreter | None = None) -> lis
                        "on every stick, so it must not read results.")
         if not _port_of(state.port):
             out.append(f"Port must be a number between 1 and 65535: {state.port}")
-    if step.key == "report" and not state.db.strip():
+    if step.key == "report" and not state.report_db.strip():
         out.append("Point at the hits database.")
+
+    if step.key == "mail":
+        problem = _domain_problem(state.domain)
+        if problem:
+            out.append(problem)
+    if step.key == "scope_init":
+        target = state.scope_file.strip()
+        if not target:
+            out.append("Name the scope file to write.")
+        elif Path(target).exists():
+            # A scope file records who authorized what and when. Overwriting
+            # one with a fresh template would destroy that quietly, so this
+            # refuses and names the file rather than asking for confirmation
+            # in a dialog nobody reads.
+            out.append(f"{target} already exists -- it records an "
+                       f"authorization, so this will not overwrite it. "
+                       f"Choose another name.")
+    if step.key in ("scope_check", "scope_target"):
+        if not state.scope_file.strip():
+            out.append("Choose a scope file.")
+        elif not Path(state.scope_file).is_file():
+            out.append(f"No such scope file: {state.scope_file}")
+    if step.key == "scope_target" and not state.scope_target.strip():
+        out.append("Give the URL to ask about.")
+    if step.key == "deps":
+        if not state.deps_path.strip():
+            out.append("Give the directory to read manifests from.")
+        elif not Path(state.deps_path).exists():
+            out.append(f"No such path: {state.deps_path}")
+    if step.key == "cve" and not CVE_RE.match(state.cve_id.strip()):
+        out.append(f"That is not a CVE id: {state.cve_id.strip() or '(empty)'}"
+                   " -- they look like CVE-2021-44228")
+    if step.key == "code":
+        if not state.code_path.strip():
+            out.append("Give the directory to analyse.")
+        elif not Path(state.code_path).exists():
+            out.append(f"No such path: {state.code_path}")
+    if step.key == "engagement":
+        if not state.reports_dir.strip():
+            out.append("Set the reports folder first.")
+        elif not assembled_sources(state.reports_dir):
+            out.append("Nothing to assemble yet -- run a scan first, and its "
+                       f"findings will land in {state.reports_dir.strip()}.")
+        if state.report_format not in REPORT_FORMATS:
+            out.append(f"Unknown report format: {state.report_format}")
+    if step.key in REPORT_SOURCES and not state.reports_dir.strip():
+        out.append("Set the reports folder, so the findings can be found "
+                   "again afterwards.")
+    if step.key == "vulns":
+        if not state.vuln_query.strip():
+            out.append("Give a product or keyword to search for.")
+        if not _positive(state.vuln_limit):
+            out.append(f"Limit must be a positive number: {state.vuln_limit}")
     return out
+
+
+def _positive(raw: str) -> int | None:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+# A CVE id, in the only shape NVD uses. A typo here would otherwise come
+# back as "not found", which reads like "not vulnerable".
+CVE_RE = re.compile(r"\ACVE-\d{4}-\d{4,}\Z", re.I)
+
+SEVERITIES = ("critical", "high", "medium", "low")
+
+REPORT_FORMATS = ("html", "md", "json")
+
+# Steps that produce a findings file, and the flag `engagement` reads it
+# back with. A lookup (cve, vulns, kev) is deliberately absent: those answer
+# a question about the world, not a question about your system, so folding
+# them into an assessment report would overstate what was examined.
+REPORT_SOURCES = {
+    "deps": "--vuln",
+    "code": "--code",
+    "mail": "--mail",
+}
+
+
+def report_path(reports_dir: str, step_key: str) -> Path | None:
+    """Where a step writes its findings, or None if it writes none.
+
+    One folder and a predictable name per step, rather than a path box per
+    scan. The question being answered is "where did the results go", and the
+    honest answer to that is one place, said once.
+    """
+    if step_key not in REPORT_SOURCES or not (reports_dir or "").strip():
+        return None
+    return Path(reports_dir.strip()).resolve() / f"{step_key}.json"
+
+
+def assembled_sources(reports_dir: str) -> list[str]:
+    """The --flag/path pairs for the reports that actually exist.
+
+    Only files on disk: naming a report that was never produced makes
+    `engagement` fail on a missing file, which reads as the assembly being
+    broken rather than as a scan not having been run yet.
+    """
+    argv: list[str] = []
+    for key, flag in REPORT_SOURCES.items():
+        found = report_path(reports_dir, key)
+        if found is not None and found.is_file():
+            argv += [flag, str(found)]
+    return argv
+
+
+def _domain_problem(value: str) -> str:
+    """Why this is not a bare domain, if it is not.
+
+    Worth a guard rather than a pass-through: `mail audit` wants
+    `example.com`, and the obvious thing to paste is the URL from a browser.
+    SPF and DMARC live on the domain that sends mail, so `www.` is usually
+    wrong too -- said as a note rather than a refusal, because a subdomain
+    can legitimately send mail.
+    """
+    value = (value or "").strip()
+    if not value:
+        return "Give the domain to audit, e.g. example.com"
+    if "://" in value or "/" in value:
+        bare = value.split("://")[-1].split("/")[0]
+        return (f"Use the bare domain, not a URL: {bare or 'example.com'} "
+                f"rather than {value}")
+    if " " in value or "." not in value:
+        return f"That does not look like a domain: {value}"
+    return ""
 
 
 def _port_of(raw: str) -> int | None:
@@ -429,11 +655,76 @@ def argv_for(step: Step, state: State,
             argv += ["--db", state.db.strip()]
         return argv
     if step.key == "report":
-        argv += ["report", "--db", state.db.strip()]
+        argv += ["report", "--db", state.report_db.strip()]
         if state.csv_out.strip():
             argv += ["--csv", state.csv_out.strip()]
         return argv
+
+    if step.key == "mail":
+        argv += ["mail", "audit", state.domain.strip()]
+        if state.mail_fail_on in SEVERITIES:
+            argv += ["--fail-on", state.mail_fail_on]
+        return argv + _report_args(step, state)
+    if step.key == "code":
+        argv += ["scan", "code", state.code_path.strip()]
+        return argv + _report_args(step, state)
+    if step.key == "engagement":
+        argv += ["engagement"] + assembled_sources(state.reports_dir)
+        argv += ["--format", state.report_format]
+        out_file = state.report_out.strip() or str(
+            Path(state.reports_dir.strip()).resolve()
+            / f"engagement.{state.report_format}")
+        return argv + ["--out", out_file]
+    if step.key == "scope_init":
+        return argv + ["scope", "--init", state.scope_file.strip()]
+    if step.key == "scope_check":
+        return argv + ["scope", state.scope_file.strip()]
+    if step.key == "scope_target":
+        return argv + ["scope", state.scope_file.strip(),
+                       "--target", state.scope_target.strip()]
+    if step.key == "deps":
+        argv += ["scan", "deps", state.deps_path.strip()]
+        if state.deps_fail_on in SEVERITIES:
+            argv += ["--fail-on", state.deps_fail_on]
+        if state.deps_enrich:
+            argv.append("--enrich")
+        return argv + _report_args(step, state)
+    if step.key == "cve":
+        return argv + ["cve", state.cve_id.strip().upper()]
+    if step.key == "vulns":
+        argv += ["vulns", state.vuln_query.strip(),
+                 "--limit", str(_positive(state.vuln_limit))]
+        if state.vuln_kev_only:
+            argv.append("--kev-only")
+        return argv
+    if step.key == "kev":
+        argv += ["kev"]
+        if state.kev_search.strip():
+            argv += ["--search", state.kev_search.strip()]
+        return argv
     raise ValueError(f"unknown step: {step.key}")
+
+
+def _report_args(step: Step, state: State) -> list[str]:
+    """`--json <folder>/<step>.json`, for the steps that produce findings."""
+    found = report_path(state.reports_dir, step.key)
+    return ["--json", str(found)] if found is not None else []
+
+
+def written_report(step: Step, state: State) -> Path | None:
+    """What a step will have written, so the window can name it afterwards.
+
+    Printed only once the step SUCCEEDS: naming a file that was never created
+    because the command failed would send the operator looking for it.
+    """
+    if step.key == "engagement":
+        if state.report_out.strip():
+            return Path(state.report_out.strip()).resolve()
+        if not state.reports_dir.strip():
+            return None
+        return (Path(state.reports_dir.strip()).resolve()
+                / f"engagement.{state.report_format}")
+    return report_path(state.reports_dir, step.key)
 
 
 def redact(argv: list[str]) -> list[str]:
@@ -502,15 +793,18 @@ def launch(argv: list[str] | None = None) -> int:
 
     root = tk.Tk()
     root.title("ColdLight - campaign console")
-    root.geometry("980x720")
-    root.minsize(820, 600)
+    root.geometry("1000x780")
+    root.minsize(820, 560)
 
     # --- shared: the config every config-bound step uses -------------------
-    top = ttk.LabelFrame(root, text="Campaign config", padding=8)
+    top = ttk.LabelFrame(root, text="Shared settings", padding=8)
     top.pack(fill="x", padx=10, pady=(10, 4))
+    top.columnconfigure(1, weight=1)
+
+    ttk.Label(top, text="Campaign config").grid(
+        row=0, column=0, sticky="e", padx=(0, 8), pady=2)
     cfg_var = tk.StringVar()
-    ttk.Entry(top, textvariable=cfg_var).pack(
-        side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Entry(top, textvariable=cfg_var).grid(row=0, column=1, sticky="we")
 
     def pick_config():
         chosen = filedialog.askopenfilename(
@@ -519,12 +813,34 @@ def launch(argv: list[str] | None = None) -> int:
         if chosen:
             cfg_var.set(chosen)
 
-    ttk.Button(top, text="Browse...", command=pick_config).pack(side="left")
+    ttk.Button(top, text="Browse...", command=pick_config).grid(
+        row=0, column=2, padx=(8, 0))
+
+    # Up here rather than on a tab: both the Assessment and the
+    # Vulnerabilities tabs write into it, and a setting on one tab that
+    # changes another tab's behaviour is a setting nobody finds.
+    ttk.Label(top, text="Reports folder").grid(
+        row=1, column=0, sticky="e", padx=(0, 8), pady=(6, 2))
+    reports_var = tk.StringVar(value="reports")
+    ttk.Entry(top, textvariable=reports_var).grid(
+        row=1, column=1, sticky="we", pady=(6, 2))
+
+    def pick_reports():
+        chosen = filedialog.askdirectory(title="Where should findings go?")
+        if chosen:
+            reports_var.set(chosen)
+
+    ttk.Button(top, text="Browse...", command=pick_reports).grid(
+        row=1, column=2, padx=(8, 0), pady=(6, 2))
+    ttk.Label(top, text="Every scan writes its findings here, and the path is "
+                        "printed below once it has. One report assembles "
+                        "them.",
+              foreground="#555").grid(row=2, column=1, sticky="w")
 
     # --- output, shared by every step --------------------------------------
     out_frame = ttk.LabelFrame(root, text="Output", padding=6)
     out_frame.pack(fill="both", expand=True, padx=10, pady=4, side="bottom")
-    out = scrolledtext.ScrolledText(out_frame, height=14, wrap="none",
+    out = scrolledtext.ScrolledText(out_frame, height=11, wrap="none",
                                     state="disabled")
     out.pack(fill="both", expand=True)
 
@@ -546,14 +862,21 @@ def launch(argv: list[str] | None = None) -> int:
         root.after(120, drain)
 
     # --- running a step ----------------------------------------------------
-    def pump(proc: subprocess.Popen, label: str) -> None:
+    def pump(proc: subprocess.Popen, step: Step) -> None:
         """Worker thread: never touches a widget, only the queue."""
         assert proc.stdout is not None
         for raw in proc.stdout:
             lines.put(raw.rstrip("\r\n"))
         code = proc.wait()
         running[0] = None
-        lines.put(f"--- {label} finished, exit {code} ---")
+        lines.put(f"--- {step.key} finished, exit {code} ---")
+        # Only on success, and only if it is really there: naming a file the
+        # command never managed to write sends the operator looking for it.
+        # `scan` exits 1 when it FINDS something, so a non-zero exit is not
+        # evidence that nothing was written.
+        written = written_report(step, state)
+        if written is not None and written.is_file():
+            lines.put(f"    report written: {written}")
 
     def run_step(step: Step) -> None:
         if running[0] is not None:
@@ -581,7 +904,7 @@ def launch(argv: list[str] | None = None) -> int:
             say(f"--- could not start it: {exc} ---")
             return
         running[0] = proc
-        threading.Thread(target=pump, args=(proc, step.key),
+        threading.Thread(target=pump, args=(proc, step),
                          daemon=True).start()
 
     def stop_running() -> None:
@@ -617,29 +940,82 @@ def launch(argv: list[str] | None = None) -> int:
         flags[key] = var
         return var
 
-    def tab_for(step: Step) -> ttk.Frame:
-        frame = ttk.Frame(book, padding=12)
-        book.add(frame, text=step.label)
-        wrap = ttk.Label(frame, text=step.blurb, wraplength=820,
+    def tab_for(key: str) -> ttk.Frame:
+        """A scrolling tab body.
+
+        Without this a tab taller than the window simply hides its lower
+        controls, with no scrollbar to hint that there is more -- the button
+        reads as missing rather than as out of view, which is exactly how the
+        Vulnerabilities tab shipped its first time.
+        """
+        tab = TABS_BY_KEY[key]
+        holder = ttk.Frame(book)
+        book.add(holder, text=tab.label)
+
+        canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+
+        frame = ttk.Frame(canvas, padding=12)
+        window = canvas.create_window((0, 0), window=frame, anchor="nw")
+        frame.bind("<Configure>", lambda e: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
+            window, width=e.width))
+
+        def wheel(event):
+            # Windows and macOS report delta; X11 sends Button-4/5 instead.
+            step = -1 if getattr(event, "delta", 0) > 0 else 1
+            canvas.yview_scroll(step, "units")
+
+        for widget in (canvas, frame):
+            widget.bind("<Enter>", lambda e, c=canvas: c.bind_all(
+                "<MouseWheel>", wheel))
+            widget.bind("<Leave>", lambda e, c=canvas: c.unbind_all(
+                "<MouseWheel>"))
+
+        wrap = ttk.Label(frame, text=tab.blurb, wraplength=820,
                          justify="left", foreground="#555")
         wrap.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         return frame
 
+    def section(parent, row, title) -> ttk.LabelFrame:
+        box = ttk.LabelFrame(parent, text=title, padding=10)
+        box.grid(row=row, column=0, columnspan=2, sticky="we", pady=(0, 10))
+        box.columnconfigure(1, weight=1)
+        parent.columnconfigure(0, weight=1)
+        return box
+
+    def add_choice(parent, row, label, key, values, default):
+        ttk.Label(parent, text=label).grid(
+            row=row, column=0, sticky="e", padx=(0, 8), pady=3)
+        var = tk.StringVar(value=default)
+        ttk.Combobox(parent, textvariable=var, values=list(values),
+                     state="readonly", width=12).grid(
+            row=row, column=1, sticky="w", pady=3)
+        fields[key] = var
+        return var
+
+    def go(step_key):
+        return lambda: run_step(STEPS_BY_KEY[step_key])
+
     # new
-    f = tab_for(STEPS_BY_KEY["new"])
+    f = tab_for("campaign_new")
     add_field(f, 1, "Campaign name", "name")
     ttk.Button(f, text="Create campaign",
                command=lambda: run_step(STEPS_BY_KEY["new"])).grid(
         row=2, column=1, sticky="w", pady=(10, 0))
 
     # validate
-    f = tab_for(STEPS_BY_KEY["validate"])
+    f = tab_for("campaign_check")
     ttk.Button(f, text="Check the config above",
                command=lambda: run_step(STEPS_BY_KEY["validate"])).grid(
         row=1, column=1, sticky="w")
 
     # build
-    f = tab_for(STEPS_BY_KEY["build"])
+    f = tab_for("campaign_build")
     add_field(f, 1, "Output directory", "out_dir", "build")
     add_flag(f, 2, "Payload shows a console window (debugging)",
              "console_payload")
@@ -667,7 +1043,7 @@ def launch(argv: list[str] | None = None) -> int:
         row=8, column=1, sticky="w", pady=(4, 0))
 
     # qr
-    f = tab_for(STEPS_BY_KEY["qr"])
+    f = tab_for("campaign_qr")
     add_field(f, 1, "Collector base URL", "qr_base_url")
     add_field(f, 2, "Campaign id", "qr_campaign")
     add_field(f, 3, "Poster file", "qr_out", "poster.png")
@@ -676,7 +1052,7 @@ def launch(argv: list[str] | None = None) -> int:
         row=4, column=1, sticky="w", pady=(10, 0))
 
     # serve
-    f = tab_for(STEPS_BY_KEY["serve"])
+    f = tab_for("campaign_serve")
     add_field(f, 1, "Bind host", "host", "127.0.0.1")
     add_field(f, 2, "Port", "port", "8080", width=10)
     add_field(f, 3, "Ingest token (ships on every stick)", "ingest_token",
@@ -698,12 +1074,117 @@ def launch(argv: list[str] | None = None) -> int:
     ttk.Button(btns, text="Stop", command=stop_running).pack(side="left")
 
     # report
-    f = tab_for(STEPS_BY_KEY["report"])
-    add_field(f, 1, "Hits database", "db_report", "hits.db")
+    f = tab_for("campaign_report")
+    add_field(f, 1, "Hits database", "report_db", "hits.db")
     add_field(f, 2, "Also write CSV (optional)", "csv_out")
-    ttk.Button(f, text="Summarise",
-               command=lambda: run_step(STEPS_BY_KEY["report"])).grid(
+    ttk.Button(f, text="Summarise", command=go("report")).grid(
         row=3, column=1, sticky="w", pady=(10, 0))
+
+    # --- assessment ------------------------------------------------------
+    f = tab_for("assessment")
+
+    box = section(f, 1, "Email spoofing posture")
+    ttk.Label(box, text=STEPS_BY_KEY["mail"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Domain (not a URL)", "domain")
+    add_choice(box, 2, "Fail at or above", "mail_fail_on", SEVERITIES, "high")
+    ttk.Button(box, text="Audit the domain", command=go("mail")).grid(
+        row=3, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 2, "Authorization scope")
+    ttk.Label(box, text="Nothing active runs without this. The template is "
+                        "refused until you replace the placeholder reference, "
+                        "and dates are compared in UTC.",
+              wraplength=760, justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Scope file", "scope_file", "scope.toml", width=38)
+
+    def pick_scope():
+        chosen = filedialog.askopenfilename(
+            title="Choose a scope file",
+            filetypes=[("Scope file", "*.toml"), ("All files", "*.*")])
+        if chosen:
+            fields["scope_file"].set(chosen)
+
+    ttk.Button(box, text="Browse...", command=pick_scope).grid(
+        row=1, column=2, sticky="w", padx=(8, 0))
+    row = ttk.Frame(box)
+    row.grid(row=2, column=1, sticky="w", pady=(6, 0))
+    ttk.Button(row, text="Create template",
+               command=go("scope_init")).pack(side="left", padx=(0, 8))
+    ttk.Button(row, text="Validate it",
+               command=go("scope_check")).pack(side="left")
+    add_field(box, 3, "Ask about this URL", "scope_target", width=38)
+    ttk.Button(box, text="Is it in scope?", command=go("scope_target")).grid(
+        row=4, column=1, sticky="w", pady=(8, 0))
+
+    # --- vulnerabilities -------------------------------------------------
+    f = tab_for("vulns")
+
+    box = section(f, 1, "In your project -- what to upgrade")
+    ttk.Label(box, text=STEPS_BY_KEY["deps"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Directory", "deps_path", ".", width=38)
+
+    def pick_deps():
+        chosen = filedialog.askdirectory(title="Choose a project directory")
+        if chosen:
+            fields["deps_path"].set(chosen)
+
+    ttk.Button(box, text="Browse...", command=pick_deps).grid(
+        row=1, column=2, sticky="w", padx=(8, 0))
+    add_choice(box, 2, "Fail at or above", "deps_fail_on", SEVERITIES, "high")
+    add_flag(box, 3, "Also fetch CVSS and CWE from NVD (slower, rate-limited)",
+             "deps_enrich")
+    ttk.Button(box, text="Scan dependencies", command=go("deps")).grid(
+        row=4, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 2, "Your source code")
+    ttk.Label(box, text=STEPS_BY_KEY["code"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Directory", "code_path", ".", width=38)
+
+    def pick_code():
+        chosen = filedialog.askdirectory(title="Choose a source directory")
+        if chosen:
+            fields["code_path"].set(chosen)
+
+    ttk.Button(box, text="Browse...", command=pick_code).grid(
+        row=1, column=2, sticky="w", padx=(8, 0))
+    ttk.Button(box, text="Analyse the code", command=go("code")).grid(
+        row=2, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 3, "One report, from everything scanned")
+    ttk.Label(box, text=STEPS_BY_KEY["engagement"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+    add_choice(box, 1, "Format", "report_format", REPORT_FORMATS, "html")
+    add_field(box, 2, "Write it to (optional)", "report_out", width=38)
+    ttk.Button(box, text="Assemble the report",
+               command=go("engagement")).grid(
+        row=3, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 4, "Look one up")
+    add_field(box, 0, "CVE id", "cve_id", width=24)
+    ttk.Button(box, text="Look it up", command=go("cve")).grid(
+        row=1, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 5, "Search a product")
+    add_field(box, 0, "Keywords", "vuln_query", width=38)
+    add_field(box, 1, "Most records", "vuln_limit", "20", width=10)
+    add_flag(box, 2, "Only ones known to be exploited in the wild",
+             "vuln_kev_only")
+    ttk.Button(box, text="Search NVD", command=go("vulns")).grid(
+        row=3, column=1, sticky="w", pady=(8, 0))
+
+    box = section(f, 6, "Exploited in the wild (CISA KEV)")
+    add_field(box, 0, "Filter by vendor, product or CVE", "kev_search",
+              width=38)
+    ttk.Button(box, text="Show the catalogue", command=go("kev")).grid(
+        row=1, column=1, sticky="w", pady=(8, 0))
 
     def sync_state() -> None:
         """Copy the widgets into State. One direction, one place."""
@@ -719,14 +1200,30 @@ def launch(argv: list[str] | None = None) -> int:
         state.admin_token = fields["admin_token"].get()
         state.csv_out = fields["csv_out"].get()
         state.python_override = fields["python_override"].get()
-        # `report` keeps its own database box so the two tabs cannot silently
-        # disagree about which file is meant.
-        page = book.tab(book.select(), "text")
-        state.db = (fields["db_report"].get() if page == "Read results"
-                    else fields["db"].get())
+        # Two separate database boxes, read straight into two separate
+        # fields. This used to pick one by comparing the selected tab's LABEL
+        # to a string, which would have broken the moment a tab was reworded.
+        state.db = fields["db"].get()
+        state.report_db = fields["report_db"].get()
         state.stage_config = flags["stage_config"].get()
         state.console_payload = flags["console_payload"].get()
         state.allow_placeholders = flags["allow_placeholders"].get()
+        state.domain = fields["domain"].get()
+        state.mail_fail_on = fields["mail_fail_on"].get()
+        state.scope_file = fields["scope_file"].get()
+        state.scope_target = fields["scope_target"].get()
+        state.deps_path = fields["deps_path"].get()
+        state.deps_fail_on = fields["deps_fail_on"].get()
+        state.deps_enrich = flags["deps_enrich"].get()
+        state.cve_id = fields["cve_id"].get()
+        state.vuln_query = fields["vuln_query"].get()
+        state.vuln_limit = fields["vuln_limit"].get()
+        state.vuln_kev_only = flags["vuln_kev_only"].get()
+        state.kev_search = fields["kev_search"].get()
+        state.code_path = fields["code_path"].get()
+        state.reports_dir = reports_var.get()
+        state.report_format = fields["report_format"].get()
+        state.report_out = fields["report_out"].get()
 
     say("ColdLight campaign console.")
     say("Every step runs the CLI as a child process and prints the exact "

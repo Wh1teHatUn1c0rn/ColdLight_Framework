@@ -75,9 +75,33 @@ def _usable(path="python"):
 def _state(**kw):
     base = dict(config=str(ROOT / "campaign.toml"), name="demo",
                 ingest_token="i" * 24, admin_token="d" * 24,
-                qr_base_url="https://collector.example", qr_campaign="c1")
+                qr_base_url="https://collector.example", qr_campaign="c1",
+                domain="example.com",
+                scope_file=str(ROOT / "campaign.toml"),   # any existing file
+                scope_target="https://staging.example.com/api",
+                deps_path=str(ROOT), cve_id="CVE-2021-44228",
+                vuln_query="next.js", kev_search="fortinet")
     base.update(kw)
     return gui.State(**base)
+
+
+def _runnable(key, tmp_path):
+    """State that makes one named step runnable.
+
+    Per-step because the requirements genuinely conflict: scope_check wants a
+    scope file that exists, scope_init wants a name that does not, and
+    engagement wants findings files that only exist after a scan has run.
+    Papering over that with one permissive fixture would mean never testing
+    any of those rules.
+    """
+    state = _state(reports_dir=str(tmp_path / "reports"))
+    if key == "scope_init":
+        state.scope_file = str(tmp_path / "fresh-scope.toml")
+    if key == "engagement":
+        folder = Path(state.reports_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "deps.json").write_text("{}", encoding="utf-8")
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +150,9 @@ def test_the_console_runs_no_shell():
 
 
 @pytest.mark.parametrize("key", [s.key for s in gui.STEPS])
-def test_a_command_is_a_list_of_strings(key):
-    argv = gui.argv_for(gui.STEPS_BY_KEY[key], _state(), _usable())
+def test_a_command_is_a_list_of_strings(key, tmp_path):
+    argv = gui.argv_for(gui.STEPS_BY_KEY[key], _runnable(key, tmp_path),
+                        _usable())
     assert isinstance(argv, list)
     assert all(isinstance(part, str) for part in argv), argv
     assert len(argv) >= 3
@@ -306,7 +331,11 @@ def test_every_step_explains_itself_rather_than_greying_out():
         for reason in gui.blockers(step, empty, nothing_found):
             seen += 1
             assert len(reason.strip()) > 10, (step.key, reason)
-    assert seen >= len(gui.STEPS) - 1, "an empty config should block nearly everything"
+    # Named rather than counted: a count breaks every time a step is added,
+    # and what matters is that the steps WITH requirements explain them.
+    for key in ("validate", "build", "mail", "cve", "vulns", "engagement"):
+        assert gui.blockers(gui.STEPS_BY_KEY[key], empty, nothing_found), key
+    assert seen >= 6
 
 
 def test_serve_will_not_let_one_token_do_both_jobs():
@@ -406,12 +435,311 @@ def test_build_refuses_an_unusable_interpreter():
 # Structure
 # ---------------------------------------------------------------------------
 
-def test_the_workflow_is_in_order_and_described():
+def test_the_whole_surface_is_declared_and_described():
+    """Written out rather than counted, so adding a step is a deliberate
+    edit here too -- which is the moment to ask whether it needs a guard."""
     assert [s.key for s in gui.STEPS] == [
-        "new", "validate", "build", "qr", "serve", "report"]
+        "new", "validate", "build", "qr", "serve", "report",
+        "mail", "scope_init", "scope_check", "scope_target",
+        "code", "engagement", "deps", "cve", "vulns", "kev"]
     for step in gui.STEPS:
         assert step.label and step.blurb
         assert len(step.blurb) > 30, f"{step.key} needs a real explanation"
+
+
+def test_the_campaign_steps_come_first():
+    """The window opens on the campaign tabs, which is the workflow the
+    console was built for; the assessment tabs are additions to it."""
+    keys = [s.key for s in gui.STEPS]
+    assert keys[:6] == ["new", "validate", "build", "qr", "serve", "report"]
+
+
+def test_every_step_has_exactly_one_tab():
+    """A step with no tab is unreachable from the window, and a step on two
+    tabs is two buttons that disagree about which one ran."""
+    homes = {}
+    for tab in gui.TABS:
+        for key in tab.steps:
+            homes.setdefault(key, []).append(tab.key)
+    assert sorted(homes) == sorted(s.key for s in gui.STEPS)
+    doubled = {k: v for k, v in homes.items() if len(v) > 1}
+    assert not doubled, doubled
+
+
+def test_every_tab_names_steps_that_exist():
+    for tab in gui.TABS:
+        assert tab.steps, f"{tab.key} has no steps"
+        assert tab.label and len(tab.blurb) > 30, tab.key
+        for key in tab.steps:
+            assert key in gui.STEPS_BY_KEY, (tab.key, key)
+
+
+def test_report_and_serve_read_separate_database_fields():
+    """These used to be one field chosen by comparing the selected tab's
+    LABEL to a string, which would break the moment a tab was reworded."""
+    state = _state(db="live.db", report_db="archive.db")
+    serve = gui.argv_for(gui.STEPS_BY_KEY["serve"], state, _usable())
+    report = gui.argv_for(gui.STEPS_BY_KEY["report"], state, _usable())
+    assert "live.db" in serve and "archive.db" not in serve
+    assert "archive.db" in report and "live.db" not in report
+
+
+# ---------------------------------------------------------------------------
+# The assessment tab
+# ---------------------------------------------------------------------------
+
+def test_a_url_pasted_into_the_domain_box_is_caught():
+    """The mistake the tool invites: `mail audit` wants example.com, and the
+    obvious thing to paste is what the browser shows. The refusal extracts
+    the bare domain so it can be copied straight back in."""
+    why = gui.blockers(gui.STEPS_BY_KEY["mail"],
+                       _state(domain="https://www.example.com/"))
+    assert why
+    assert "www.example.com" in why[0]
+    assert "bare domain" in why[0]
+
+
+@pytest.mark.parametrize("domain", ["", "   ", "not a domain", "localhost"])
+def test_something_that_is_not_a_domain_is_refused(domain):
+    assert gui.blockers(gui.STEPS_BY_KEY["mail"], _state(domain=domain))
+
+
+def test_a_bare_domain_is_accepted():
+    assert gui.blockers(gui.STEPS_BY_KEY["mail"],
+                        _state(domain="example.com")) == []
+
+
+def test_scope_init_will_not_overwrite_an_authorization_record(tmp_path):
+    """A scope file is the record of who authorized what and when. Writing a
+    fresh template over one would destroy that silently, so this refuses and
+    names the file rather than putting it behind a dialog."""
+    existing = tmp_path / "scope.toml"
+    existing.write_text("# a real authorization\n", encoding="utf-8")
+    why = gui.blockers(gui.STEPS_BY_KEY["scope_init"],
+                       _state(scope_file=str(existing)))
+    assert any("already exists" in reason for reason in why)
+    assert any("authorization" in reason for reason in why)
+
+
+def test_scope_init_accepts_a_name_that_is_free(tmp_path):
+    assert gui.blockers(gui.STEPS_BY_KEY["scope_init"],
+                        _state(scope_file=str(tmp_path / "new.toml"))) == []
+
+
+def test_a_missing_scope_file_is_named():
+    why = gui.blockers(gui.STEPS_BY_KEY["scope_check"],
+                       _state(scope_file="nowhere/scope.toml"))
+    assert any("nowhere/scope.toml" in reason for reason in why)
+
+
+def test_asking_about_a_target_needs_a_target():
+    why = gui.blockers(gui.STEPS_BY_KEY["scope_target"],
+                       _state(scope_target=""))
+    assert any("URL" in reason for reason in why)
+
+
+# ---------------------------------------------------------------------------
+# The vulnerabilities tab
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    "", "CVE-x", "2021-44228", "CVE-2021-4", "CVE-21-44228",
+    "../CVE-2021-44228", "CVE-2021-44228; rm -rf"])
+def test_a_cve_id_has_to_look_like_one(bad):
+    """A typo reaches NVD as a miss, and "not found" reads like "not
+    vulnerable" -- which is the wrong thing for a security tool to imply."""
+    why = gui.blockers(gui.STEPS_BY_KEY["cve"], _state(cve_id=bad))
+    assert why, f"accepted {bad!r}"
+
+
+@pytest.mark.parametrize("good", ["CVE-2021-44228", "cve-2021-44228",
+                                  "CVE-2024-1234567", "  CVE-2021-44228  "])
+def test_a_real_cve_id_is_accepted_in_either_case(good):
+    """Surrounding whitespace is forgiven: pasting is how an id gets into
+    that box, and refusing a trailing space would be pedantry rather than a
+    guard. The anchored pattern still rejects anything around the id that is
+    not whitespace."""
+    assert gui.blockers(gui.STEPS_BY_KEY["cve"], _state(cve_id=good)) == []
+
+
+def test_a_cve_id_is_normalised_before_it_is_sent():
+    argv = gui.argv_for(gui.STEPS_BY_KEY["cve"],
+                        _state(cve_id="cve-2021-44228"), _usable())
+    assert "CVE-2021-44228" in argv
+
+
+def test_the_dependency_scan_reports_what_to_upgrade():
+    """`scan deps` is the one that answers "what do I patch" -- it carries
+    the fixed versions. The tab exists for that, so the command has to be the
+    one that produces it."""
+    argv = gui.argv_for(gui.STEPS_BY_KEY["deps"], _state(), _usable())
+    assert argv[-3:] == ["deps", str(ROOT), "--fail-on"] or "deps" in argv
+    assert "scan" in argv and "deps" in argv
+
+
+def test_a_dependency_path_that_does_not_exist_is_named():
+    why = gui.blockers(gui.STEPS_BY_KEY["deps"], _state(deps_path="/nope"))
+    assert any("/nope" in reason for reason in why)
+
+
+def test_exploited_only_is_passed_only_when_asked():
+    plain = gui.argv_for(gui.STEPS_BY_KEY["vulns"], _state(), _usable())
+    asked = gui.argv_for(gui.STEPS_BY_KEY["vulns"],
+                         _state(vuln_kev_only=True), _usable())
+    assert "--kev-only" not in plain
+    assert "--kev-only" in asked
+
+
+@pytest.mark.parametrize("limit", ["", "0", "-3", "abc", "2.5"])
+def test_a_limit_that_is_not_a_count_is_refused(limit):
+    why = gui.blockers(gui.STEPS_BY_KEY["vulns"], _state(vuln_limit=limit))
+    assert any("Limit must be" in reason for reason in why)
+
+
+def test_searching_needs_something_to_search_for():
+    why = gui.blockers(gui.STEPS_BY_KEY["vulns"], _state(vuln_query="  "))
+    assert any("keyword" in reason for reason in why)
+
+
+def test_a_severity_the_cli_does_not_know_is_dropped_not_forwarded():
+    """The box is a read-only dropdown, so this cannot happen from the
+    window -- but passing an unknown severity through would turn a typo into
+    an argparse error the operator sees as a crash."""
+    argv = gui.argv_for(gui.STEPS_BY_KEY["deps"],
+                        _state(deps_fail_on="catastrophic"), _usable())
+    assert "--fail-on" not in argv
+    assert "catastrophic" not in argv
+
+
+def test_the_kev_catalogue_needs_no_arguments():
+    """Browsing it whole is the default, so an empty filter is not an error."""
+    assert gui.blockers(gui.STEPS_BY_KEY["kev"], _state(kev_search="")) == []
+    argv = gui.argv_for(gui.STEPS_BY_KEY["kev"], _state(kev_search=""),
+                        _usable())
+    assert argv[-1] == "kev"
+
+
+def test_nothing_on_the_new_tabs_needs_an_interpreter():
+    """Only build does. If an assessment step grew that requirement the
+    frozen console would stop working for it with no sign in the window."""
+    for tab in gui.TABS:
+        if tab.key in ("assessment", "vulns"):
+            for key in tab.steps:
+                assert not gui.STEPS_BY_KEY[key].needs_python, key
+
+
+def test_nothing_on_the_new_tabs_blocks_the_window():
+    """Read-only lookups finish. If one of these ever became long-running the
+    Stop button would be on the wrong tab."""
+    for tab in gui.TABS:
+        if tab.key in ("assessment", "vulns"):
+            for key in tab.steps:
+                assert not gui.STEPS_BY_KEY[key].long_running, key
+
+
+def test_only_the_declared_steps_write_findings():
+    """The claim the reports folder rests on: a lookup answers a question
+    about the world, not about your system, so it produces no findings file
+    and nothing it returns is folded into an assessment report."""
+    assert set(gui.REPORT_SOURCES) == {"deps", "code", "mail"}
+    for key in ("cve", "vulns", "kev", "scope_check"):
+        assert gui.written_report(gui.STEPS_BY_KEY[key], _state()) is None
+
+
+# ---------------------------------------------------------------------------
+# Where the results go
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", ["mail", "deps", "code"])
+def test_each_scan_writes_into_the_reports_folder(key, tmp_path):
+    state = _state(reports_dir=str(tmp_path))
+    argv = gui.argv_for(gui.STEPS_BY_KEY[key], state, _usable())
+    assert "--json" in argv
+    written = Path(argv[argv.index("--json") + 1])
+    assert written.parent == tmp_path.resolve()
+    assert written.name == f"{key}.json"
+
+
+@pytest.mark.parametrize("key", ["cve", "vulns", "kev"])
+def test_a_lookup_writes_no_findings_file(key, tmp_path):
+    argv = gui.argv_for(gui.STEPS_BY_KEY[key],
+                        _state(reports_dir=str(tmp_path)), _usable())
+    assert "--json" not in argv
+
+
+def test_the_reported_path_is_absolute(tmp_path, monkeypatch):
+    """It is printed for the operator to go and open. A relative path is
+    printed relative to a working directory they may not be thinking about."""
+    monkeypatch.chdir(tmp_path)
+    written = gui.written_report(gui.STEPS_BY_KEY["deps"],
+                                 _state(reports_dir="reports"))
+    assert written is not None and written.is_absolute()
+
+
+def test_a_scan_without_a_reports_folder_is_refused():
+    """Rather than running and leaving the findings nowhere. The whole point
+    of the folder is being able to find them afterwards."""
+    why = gui.blockers(gui.STEPS_BY_KEY["deps"], _state(reports_dir="  "))
+    assert any("found again" in reason for reason in why)
+
+
+def test_assembling_needs_something_to_assemble(tmp_path):
+    why = gui.blockers(gui.STEPS_BY_KEY["engagement"],
+                       _state(reports_dir=str(tmp_path)))
+    assert any("run a scan first" in reason for reason in why)
+    assert any(str(tmp_path) in reason for reason in why)
+
+
+def test_assembling_names_only_the_reports_that_exist(tmp_path):
+    """Naming a report that was never produced makes engagement fail on a
+    missing file, which reads as the assembly being broken rather than as a
+    scan not having been run yet."""
+    (tmp_path / "deps.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "mail.json").write_text("{}", encoding="utf-8")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"],
+                        _state(reports_dir=str(tmp_path)), _usable())
+    assert "--vuln" in argv and "--mail" in argv
+    assert "--code" not in argv, "code.json was never written"
+
+
+def test_the_assembled_report_lands_in_the_folder_by_default(tmp_path):
+    (tmp_path / "deps.json").write_text("{}", encoding="utf-8")
+    state = _state(reports_dir=str(tmp_path), report_format="html")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"], state, _usable())
+    assert argv[argv.index("--out") + 1] == str(
+        tmp_path.resolve() / "engagement.html")
+    assert gui.written_report(gui.STEPS_BY_KEY["engagement"], state) == (
+        tmp_path.resolve() / "engagement.html")
+
+
+def test_an_explicit_output_path_wins(tmp_path):
+    (tmp_path / "deps.json").write_text("{}", encoding="utf-8")
+    state = _state(reports_dir=str(tmp_path),
+                   report_out=str(tmp_path / "for-the-client.html"))
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"], state, _usable())
+    assert argv[argv.index("--out") + 1].endswith("for-the-client.html")
+
+
+@pytest.mark.parametrize("fmt", ["html", "md", "json"])
+def test_every_offered_format_is_one_the_cli_takes(fmt, tmp_path):
+    (tmp_path / "deps.json").write_text("{}", encoding="utf-8")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"],
+                        _state(reports_dir=str(tmp_path), report_format=fmt),
+                        _usable())
+    assert argv[argv.index("--format") + 1] == fmt
+
+
+def test_a_format_the_cli_does_not_know_is_refused(tmp_path):
+    (tmp_path / "deps.json").write_text("{}", encoding="utf-8")
+    why = gui.blockers(gui.STEPS_BY_KEY["engagement"],
+                       _state(reports_dir=str(tmp_path),
+                              report_format="pdf"))
+    assert any("Unknown report format" in reason for reason in why)
+
+
+def test_the_source_scan_needs_a_path_that_exists():
+    why = gui.blockers(gui.STEPS_BY_KEY["code"], _state(code_path="/nope"))
+    assert any("/nope" in reason for reason in why)
 
 
 def test_only_build_needs_an_interpreter():

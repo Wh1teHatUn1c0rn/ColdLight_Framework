@@ -124,6 +124,87 @@ All notable changes to ColdLight. Format loosely follows
   assertions are load-bearing and not merely longer.
 
 ### Added
+- **One reports folder, and one report.** Each scan on the console now writes
+  its findings to a predictable path — `deps.json`, `code.json`,
+  `mail.json` — inside a folder set once in the window's top bar, and the
+  window prints the absolute path once the file is really there. *One report*
+  assembles whatever is in the folder through `engagement`, into HTML,
+  Markdown or JSON. The HTML carries each finding's severity, its CWE and the
+  file path it was found in.
+
+  The folder lives in the top bar rather than on a tab because both tabs
+  write into it, and a setting on one tab that changes another tab's
+  behaviour is a setting nobody finds.
+
+  It names only the reports that exist. Naming one that was never produced
+  makes `engagement` fail on a missing file, which reads as the assembly
+  being broken rather than as a scan not having been run yet — and that is
+  the kind of error that makes somebody stop trusting a tool. The path is
+  printed only after the step succeeds AND the file is on disk, for the same
+  reason.
+
+  `scan code` joined the tab for this: `engagement` takes `--vuln` and
+  `--code`, and a report with only dependency findings is a thinner answer to
+  "what is wrong with my project" than the tool can actually give. Lookups —
+  one CVE, a product search, the KEV catalogue — write nothing, because they
+  answer a question about the world rather than about your system.
+
+  Checked end to end rather than by reading the argv: `mail audit` and
+  `scan code` into a folder, then assemble. 26 findings from 2 sources into a
+  37 KB HTML report, with the file paths in it.
+
+  NOT wired in: ATT&CK. `detect map` maps what the awareness exercise does to
+  techniques; it says nothing about a scanned host, and feeding it into a
+  vulnerability report would imply a mapping that does not exist.
+
+- **Every console tab scrolls, because one of them was hiding its own
+  controls.** A screenshot showed the Vulnerabilities tab cut off mid-section
+  — one button below the fold and two whole sections off-screen — with no
+  scrollbar to suggest there was more. A tab that silently clips reads as a
+  missing feature rather than as something out of view, which is the worst
+  way for a window to be wrong. Every tab body is now a scrolling canvas, not
+  just that one, and the window opens slightly taller with a shorter output
+  pane.
+
+- **Two more tabs on the console: assessment, and vulnerabilities.** The
+  first carries `mail audit` and the authorization scope file — write a
+  template, validate it, ask it about a URL. The second answers "what do I
+  patch": `scan deps`, which reports the fixed versions, plus one CVE by id,
+  a keyword search of NVD, and the CISA exploited-in-the-wild catalogue.
+  Everything on both is read-only — public DNS, a published policy file, and
+  lookups against OSV.dev, NVD and CISA — and a test asserts it.
+
+  The grouping is now declared rather than implied by the order the view
+  happens to build things in. A `Tab` names the steps that live on it, so a
+  test can hold two things that otherwise rot in silence: a step with no tab
+  is unreachable from the window, and a step on two tabs is two buttons
+  disagreeing about which one ran.
+
+  Three refusals exist because the tool invites the mistake. A URL pasted
+  into the domain box — `mail audit` wants `example.com` and the obvious
+  thing to paste is the address bar, so the refusal extracts the bare domain
+  to copy back in. A scope template written over an existing file, which
+  would destroy the record of who authorized what; it refuses and names the
+  file rather than hiding behind a confirmation dialog. And a CVE id that is
+  not one, because a typo reaches NVD as a miss and "not found" reads like
+  "not vulnerable".
+
+  A coupling went while I was in there. `sync_state` decided WHICH DATABASE
+  to use by comparing the selected tab's LABEL to the string "Read results",
+  so shortening the labels for eight tabs would have quietly pointed the
+  report step at the serve tab's file. Report has its own field now.
+
+  Two of my own test expectations were wrong rather than the code. A trailing
+  space on a pasted CVE id is stripped and accepted, which is right —
+  pasting is how an id gets into that box — so that case moved from the
+  refused list to the accepted one. And the parametrised "every step
+  produces a command" test needed a per-step fixture, because one State
+  cannot satisfy every step: `scope_check` needs a scope file that exists
+  and `scope_init` needs a name that does not. That conflict is the feature,
+  so the fixture respects it instead of smoothing it over.
+
+  100 tests on the console, 30 probes.
+
 - **A campaign console, and a Windows executable of it.** Six tabs in the
   order the work happens — create, check, compile and stage, QR poster,
   collect, read results — reached with `coldlight gui`, or by double-clicking

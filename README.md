@@ -63,7 +63,7 @@ Security policy, and the list of things this tool will never do, are in
 | File | Purpose |
 |------|---------|
 | `coldlight.py` | **The CLI.** `new` / `validate` / `build` — drives everything. |
-| `coldlight_gui.py` | The campaign console: the `new` → `build` → `serve` → `report` sequence in a window, driving the CLI as a child process (powers `coldlight gui`). |
+| `coldlight_gui.py` | The console: the campaign sequence plus the assessment and vulnerability tabs, in a window, driving the CLI as a child process (powers `coldlight gui`). |
 | `build_gui.py` | Freezes the console into `dist/coldlight-gui.exe`, with the single-file bundle embedded so it can still build payloads. |
 | `coldlight_config.py` | Campaign config schema, loading, and validation (shared by CLI + payload). |
 | `coldlight_awareness.py` | The payload. Config-driven; logs the run, shows an awareness message, optional beacon. |
@@ -101,20 +101,71 @@ Security policy, and the list of things this tool will never do, are in
 | `CHANGELOG.md` | Release notes, including the bugs found and fixed along the way. |
 | `.gitignore` | Excludes campaign results (they contain PII) and signing material; **keeps** `.coldlight/baseline.json`, which is meant to be reviewed. |
 
-## The campaign console
+## The console
 
-A window, for the half of the work that is a sequence rather than a command:
+A window, for the work that is a sequence rather than a single command:
 
 ```bash
 python coldlight.py gui          # from a checkout
 coldlight-gui                    # after pip install
 ```
 
-Six tabs in the order you need them — create a campaign, check the config,
-compile and stage, render a QR poster, collect hits, read results. Each one
-runs the CLI as a child process and **prints the exact command first**, with
-the tokens masked, so the window is a way into the tool rather than a layer
-over it.
+Eight tabs. Six are the campaign in order — create, check, compile and
+stage, QR poster, collect hits, read results — and two are the assessment
+side:
+
+| tab | what is on it |
+| --- | --- |
+| **Assessment** | `mail audit` for email-spoofing posture, and the authorization scope file: write a template, validate it, ask it about a URL |
+| **Vulnerabilities** | `scan deps` for what to upgrade (it reports the fixed versions), `scan code` for insecure patterns and leaked secrets, **one report** assembling both, then one CVE by id, a keyword search of NVD, and the CISA exploited-in-the-wild catalogue |
+
+Everything on both new tabs is read-only: public DNS, a published policy
+file, and lookups against OSV.dev, NVD and CISA. Nothing is probed, and no
+exploit code is fetched or run.
+
+### Where the findings go
+
+One **reports folder**, set once in the window's top bar, because both tabs
+write into it. Each scan drops its findings there under a predictable name —
+`deps.json`, `code.json`, `mail.json` — and the window prints the **absolute
+path** of the file once it exists:
+
+```
+--- deps finished, exit 1 ---
+    report written: C:\projects\site\reports\deps.json
+```
+
+*One report* then assembles whatever is in the folder into a single
+HTML, Markdown or JSON document. It names only the files that are actually
+there, so a scan you have not run yet is a missing section rather than a
+crash. The HTML carries each finding's severity, its CWE, **and the file path
+it was found in** — which is the thing you want when the question is "where
+is this".
+
+Lookups — one CVE, a product search, the KEV catalogue — deliberately write
+nothing. They answer a question about the world, not about your system, so
+folding them into an assessment report would overstate what was examined.
+
+**ATT&CK is not in this.** `detect map` maps what the awareness *exercise*
+does to ATT&CK techniques; it says nothing about a scanned host. Vulnerability
+findings come from OSV.dev, NVD and CISA KEV. Wiring one into the other would
+imply a mapping that does not exist.
+
+Each tab runs the CLI as a child process and **prints the exact command
+first**, with the tokens masked, so the window is a way into the tool rather
+than a layer over it.
+
+Three of the refusals are there because the tool invites the mistake:
+
+- **a URL pasted into the domain box.** `mail audit` wants `example.com`, and
+  the obvious thing to paste is what the browser shows. The refusal extracts
+  the bare domain so it can be copied straight back in.
+- **writing a scope template over an existing file.** A scope file is the
+  record of who authorized what and when, so this refuses and names the file
+  rather than hiding behind a confirmation dialog.
+- **a CVE id that is not one.** A typo reaches NVD as a miss, and "not found"
+  reads like "not vulnerable" — the wrong thing for a security tool to
+  imply.
 
 **It wraps the CLI; it does not reimplement it.** Every step shells out to
 the same entry point a terminal would call, which is what keeps the
