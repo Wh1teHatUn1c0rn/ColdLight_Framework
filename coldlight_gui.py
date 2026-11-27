@@ -858,6 +858,29 @@ def written_report(step: Step, state: State) -> Path | None:
     return report_path(state.reports_dir, step.key)
 
 
+def ensure_report_dir(step: Step, state: State) -> str:
+    """Create the folder a step is about to write into. "" when fine.
+
+    The CLI does not create it: `--json reports/mail.json` is a path, and a
+    tool asked to write one file does not go making directories. From a
+    terminal that is right -- you typed the path, so you know where it goes.
+    From a window where the folder is a setting somebody filled in once, it
+    is not, and every scan failed on first use with a FileNotFoundError
+    traceback in the output pane.
+
+    Returns the problem rather than raising, because the window shows
+    problems as a line of text next to the step that caused them.
+    """
+    target = written_report(step, state)
+    if target is None:
+        return ""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"Cannot create the reports folder {target.parent}: {exc}"
+    return ""
+
+
 def redact(argv: list[str]) -> list[str]:
     """A copy of argv safe to show on screen and paste into a ticket.
 
@@ -1019,6 +1042,11 @@ def launch(argv: list[str] | None = None) -> int:
             say(f"--- {step.key} cannot run yet ---")
             for reason in why:
                 say(f"    {reason}")
+            return
+        trouble = ensure_report_dir(step, state)
+        if trouble:
+            say(f"--- {step.key} cannot run ---")
+            say(f"    {trouble}")
             return
         try:
             argv_list = argv_for(step, state, interp[0])

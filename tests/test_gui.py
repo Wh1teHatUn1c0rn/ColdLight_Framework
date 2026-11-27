@@ -314,7 +314,7 @@ def test_a_missing_config_is_named_in_the_refusal():
     assert any("nowhere/campaign.toml" in reason for reason in why)
 
 
-def test_every_step_explains_itself_rather_than_greying_out():
+def test_every_step_explains_itself_rather_than_greying_out(tmp_path):
     """Every blocker is a sentence naming what to supply. A disabled control
     with no reason is indistinguishable from a broken one.
 
@@ -323,8 +323,15 @@ def test_every_step_explains_itself_rather_than_greying_out():
     operator cannot act on. The interpreter's own text is passed through
     verbatim, so it is posed here as the real thing rather than a placeholder
     -- asserting the shape of a one-character fixture would have been a test
-    of the fixture."""
-    empty = gui.State()
+    of the fixture.
+
+    reports_dir is pinned to tmp_path because State()'s default is the
+    RELATIVE path "reports", which resolves against whatever directory pytest
+    was started in. Taking a screenshot of the app wrote reports/mail.json
+    into the repository, `engagement` stopped counting as blocked, and this
+    test failed with no code change at all.
+    """
+    empty = gui.State(reports_dir=str(tmp_path / "reports"))
     nothing_found = gui.find_python(runner=lambda *a, **k: _Reply(1, ""))
     seen = 0
     for step in gui.STEPS:
@@ -883,3 +890,34 @@ def test_every_blurb_says_what_happens_not_what_it_is_called():
         assert len(step.blurb) > 80, step.key
         assert step.blurb.rstrip().endswith("."), step.key
         assert step.blurb.lower() != step.label.lower()
+
+
+def test_the_reports_folder_is_created_before_anything_writes_to_it(tmp_path):
+    """Found by photographing the console for the user guide: every scan came
+    back with a FileNotFoundError, because `--json reports/mail.json` cannot
+    be written when reports/ does not exist. The CLI is right not to create
+    it -- you typed that path -- but in a window the folder is a setting
+    somebody filled in once, and nothing was creating it."""
+    folder = tmp_path / "not-there-yet" / "reports"
+    state = _state(reports_dir=str(folder))
+    assert not folder.exists()
+
+    assert gui.ensure_report_dir(gui.STEPS_BY_KEY["mail"], state) == ""
+    assert folder.is_dir()
+
+
+def test_a_step_that_writes_nothing_needs_no_folder(tmp_path):
+    folder = tmp_path / "never-made"
+    state = _state(reports_dir=str(folder))
+    assert gui.ensure_report_dir(gui.STEPS_BY_KEY["kev"], state) == ""
+    assert not folder.exists(), "a lookup should not create a reports folder"
+
+
+def test_a_folder_that_cannot_be_created_is_reported_not_raised(tmp_path):
+    """The window shows problems as a line of text beside the step, so this
+    returns the trouble rather than throwing it at the event loop."""
+    blocker = tmp_path / "in-the-way"
+    blocker.write_text("not a directory", encoding="utf-8")
+    state = _state(reports_dir=str(blocker / "reports"))
+    trouble = gui.ensure_report_dir(gui.STEPS_BY_KEY["mail"], state)
+    assert trouble and "Cannot create the reports folder" in trouble

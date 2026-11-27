@@ -123,6 +123,37 @@ All notable changes to ColdLight. Format loosely follows
   mutation probes break those roles and each fires its test, so the new
   assertions are load-bearing and not merely longer.
 
+### Fixed
+- **The console never created the reports folder, so every scan failed the
+  first time.** `--json reports/mail.json` cannot be written when `reports/`
+  does not exist, and nothing was creating it -- so the whole "one reports
+  folder" feature came back as a FileNotFoundError traceback and `exit 1` in
+  the output pane.
+
+  The CLI is right not to create it: you typed that path, so you know where
+  it goes, and a tool asked to write one file should not go making
+  directories. In a window where the folder is a setting somebody filled in
+  once, that reasoning does not hold, so the console creates it before
+  running any step that writes into it -- and reports the trouble as a line
+  of text rather than throwing it at the event loop.
+
+  Found by photographing the app for the user guide. An end-to-end check of
+  the same chain had passed earlier because I created the folder by hand with
+  mkdir before running anything, which is exactly the step a first-time user
+  does not perform.
+
+- **A test depended on the directory it was run from.** The blocker test used
+  `State()`, whose `reports_dir` defaults to the RELATIVE path `reports`, so
+  whether `engagement` counted as blocked depended on whether a folder of
+  that name with findings in it happened to sit beside wherever pytest was
+  started. Taking a screenshot of the app wrote `reports/mail.json` into the
+  repository and the test began failing with no code change at all.
+
+  Pinned to tmp_path, and checked passing both with that folder present and
+  with it absent. A test whose result depends on the contents of the current
+  directory fails mysteriously on somebody else's machine, and the mystery is
+  the expensive part.
+
 ### Added
 - **`engagement --web`, so a web audit reaches the report.** Findings arrive
   under a Web surface heading. What the loader is careful about is the notes:
