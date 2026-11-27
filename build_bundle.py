@@ -23,7 +23,8 @@ Compressed base64 cannot corrupt the payload, and `--verify` proves extraction
 is byte-identical to the sources the test suite ran against.
 
 The campaign templates are embedded too, so `new` and `build` work from the
-standalone file (an installed wheel cannot do that -- see README).
+standalone file (an installed wheel cannot do that -- see
+docs/building.md).
 
 This script is a development tool; it is not shipped in the package.
 """

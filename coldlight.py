@@ -211,7 +211,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     if not CAMPAIGN_TEMPLATE.is_file():
         # Writing an empty config and claiming success would be worse than
         # refusing. This happens when running from an installed wheel, which
-        # does not ship the campaign templates -- see README ("Installing").
+        # does not ship the campaign templates -- see docs/install.md.
         print(f"error: campaign template not found at {CAMPAIGN_TEMPLATE}.")
         print("  `new` and `build` need the templates that ship beside the "
               "modules in a checkout.")

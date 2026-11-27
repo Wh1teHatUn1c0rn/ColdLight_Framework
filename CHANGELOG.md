@@ -779,6 +779,61 @@ All notable changes to ColdLight. Format loosely follows
     that genuinely have neither.
 
 ### Changed
+- **The README is a landing page again, and the reference material moved to
+  `docs/`.** It had grown to 2,308 lines, which is where documentation goes to
+  drift: it stated the test count in two different places, as 1,548 and as
+  1,881, and the real number was 2,154. Neither figure was close, both read
+  perfectly well, and nothing in the build would ever have caught either.
+
+  Length was the cause rather than carelessness. A page nobody re-reads end to
+  end cannot be kept true by intention, so the landing page is now 323 lines --
+  what the tool is, the guardrails, installing, every command in one table, and
+  the four honesty rules -- and the detail lives in fifteen files under `docs/`,
+  one per area, each short enough that a reader will notice when it is wrong.
+
+  The prose was carried across by line range rather than retyped, so no
+  paragraph was quietly paraphrased into something slightly different. Of the
+  old file's substantive lines, 29 do not appear in the new set, and all 29 are
+  either a heading that changed level or one of the facts listed below.
+
+  Every claim was checked against the code rather than read for plausibility.
+  All 89 command lines the old README showed were parsed with the real argparse
+  parser; counts were read off the modules; the bundle numbers came from a real
+  `build_bundle.py --verify` run.
+
+  What was actually wrong:
+
+  - the test count, twice (1,548 and 1,881 -> **2,154**)
+  - "`ci.yml` has three jobs", above a table listing four (it defines four,
+    which fan out to nine runs)
+  - the bundle: `~360 KiB` -> **468 KiB**, `29 module(s)` -> **31**, and a
+    verify transcript reading `1506 passed, 42 skipped` -> **2111 passed, 43
+    skipped**
+  - **the console's two assessment tabs**, still documented as *Assessment* and
+    *Vulnerabilities* after they were renamed to *Exposure* and *Known
+    problems*. The one error that would actually have cost a user time: it told
+    them to look for tabs that no longer exist under those labels.
+  - "Six modules produce findings" -> **eight**
+  - `coldlight_safelist.py`, which the README never mentioned at all
+  - `scan ioc . --stale-after 30`, shown as a worked example although the
+    parser rejects it: `--pack` is required
+
+  Several numbers that looked like obvious candidates were correct and were left
+  alone -- six canary probes, 37 DKIM selectors, 20 AI rules, ten assurance
+  classes with seven outside the tool. One of those was briefly "corrected" in
+  the wrong direction because the audit script measured the length of the string
+  `"external"` and reported eight classes; the README's seven was right.
+
+  Two code comments pointed at README sections that no longer exist there
+  (`coldlight.py` said *see README ("Installing")*) and now name the file the
+  content moved to.
+
+  Known gap, documented rather than papered over: **`web audit` has no row in
+  the assurance ledger.** Its findings reach the deliverable under *Web
+  surface*, but the ledger's ten classes do not include web posture, so a run
+  that audited a site shows nothing for it in the one artifact whose job is to
+  say what was examined.
+
 - A grouped finding's per-advisory detail moved from `evidence` to a new
   `rows` field, which the renderers draw as a table. The table is capped at 40
   rows and says so when it truncates (`the first 40 of 60`), because a cap
