@@ -647,10 +647,18 @@ def test_nothing_on_the_new_tabs_blocks_the_window():
 def test_only_the_declared_steps_write_findings():
     """The claim the reports folder rests on: a lookup answers a question
     about the world, not about your system, so it produces no findings file
-    and nothing it returns is folded into an assessment report."""
-    assert set(gui.REPORT_SOURCES) == {"deps", "code", "mail"}
+    and nothing it returns is folded into an assessment report.
+
+    The set itself is deliberately NOT named here any more. It was, and that
+    made this a second place to remember when a step was added -- which is
+    half of how `web` came to be written and never assembled. The membership
+    of the two lists is asserted against each other instead, by
+    test_every_report_file_reaches_the_report; this test keeps only the claim
+    in its first paragraph, which no new step changes."""
     for key in ("cve", "vulns", "kev", "scope_check"):
         assert gui.written_report(gui.STEPS_BY_KEY[key], _state()) is None
+        assert key not in gui.REPORT_SOURCES
+        assert key not in gui.REPORT_FILES
 
 
 # ---------------------------------------------------------------------------
@@ -790,18 +798,23 @@ def test_the_cli_passthrough_flag_is_documented():
     assert gui.CLI_FLAG in (gui.__doc__ or "")
 
 
-def test_a_web_audit_writes_evidence_that_cannot_be_assembled_yet(tmp_path):
-    """Both halves of an honest compromise. engagement has no --web flag, so
-    the file is written to keep the evidence and deliberately left out of the
-    assembly -- listing it would make the assembly fail on a flag that does
-    not exist."""
+def test_a_web_audit_is_written_and_then_assembled(tmp_path):
+    """This test used to assert the opposite, and its name ended in "yet".
+
+    engagement had no --web flag, so the console wrote web.json to keep the
+    evidence and left it out of the assembly -- an honest compromise, pinned
+    here on purpose. engagement gained the flag and neither this test nor the
+    map was revisited, so for two commits a report assembled after a web
+    audit silently contained no web findings and did not say the web surface
+    had gone unassessed. Keeping evidence on disk is not putting it in the
+    deliverable, and the deliverable is what somebody acts on."""
     state = _state(reports_dir=str(tmp_path))
     argv = gui.argv_for(gui.STEPS_BY_KEY["web"], state, _usable())
     assert argv[argv.index("--json") + 1].endswith("web.json")
     assert "web" in gui.REPORT_FILES
-    assert "web" not in gui.REPORT_SOURCES
+    assert gui.REPORT_SOURCES["web"] == "--web"
     (tmp_path / "web.json").write_text("{}", encoding="utf-8")
-    assert "web.json" not in " ".join(gui.assembled_sources(str(tmp_path)))
+    assert "web.json" in " ".join(gui.assembled_sources(str(tmp_path)))
 
 
 @pytest.mark.parametrize("url,reason", [
@@ -921,3 +934,94 @@ def test_a_folder_that_cannot_be_created_is_reported_not_raised(tmp_path):
     state = _state(reports_dir=str(blocker / "reports"))
     trouble = gui.ensure_report_dir(gui.STEPS_BY_KEY["mail"], state)
     assert trouble and "Cannot create the reports folder" in trouble
+
+
+# ---------------------------------------------------------------------------
+# The two lists that have to agree
+#
+# They did not, for two commits. `web` was absent from REPORT_SOURCES with a
+# comment saying it was deliberate -- true when engagement had no --web flag,
+# and quietly wrong afterwards. The console kept writing web.json and never
+# passing it, so a report assembled after a web audit had no web findings and
+# no statement that the web surface went unassessed.
+#
+# Derived from both sides rather than listed, so the next step to write a
+# report file cannot repeat it.
+# ---------------------------------------------------------------------------
+
+def _engagement_flags():
+    """Every option `coldlight engagement` actually accepts."""
+    import argparse
+
+    import coldlight
+
+    for action in coldlight.build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            engagement = action.choices["engagement"]
+            return {option for item in engagement._actions
+                    for option in item.option_strings}
+    raise AssertionError("no subparsers on the top-level parser")
+
+
+def test_every_report_file_reaches_the_report():
+    """A step that writes findings the report never reads is the bug this
+    test exists for. Keeping the evidence on disk is not the same as putting
+    it in the deliverable, and the deliverable is what somebody acts on."""
+    missing = [key for key in gui.REPORT_FILES
+               if key not in gui.REPORT_SOURCES]
+    assert not missing, (
+        f"these steps write a report file that `engagement` is never given: "
+        f"{missing}. Add each to REPORT_SOURCES with the flag engagement "
+        f"reads it with, or the findings are collected and silently dropped.")
+
+
+def test_every_report_source_flag_exists_on_engagement():
+    """What makes the original fear impossible rather than unlikely.
+
+    `web` was left out because naming a flag engagement did not have would
+    break the assembly at run time. This turns that into a test failure here:
+    a typo, or a flag engagement later loses, fails in CI rather than on
+    somebody's machine mid-engagement."""
+    flags = _engagement_flags()
+    unknown = {key: flag for key, flag in gui.REPORT_SOURCES.items()
+               if flag not in flags}
+    assert not unknown, (
+        f"REPORT_SOURCES names flag(s) `engagement` does not accept: "
+        f"{unknown}. The assembly would fail at run time.")
+
+
+def test_a_web_audit_reaches_the_assembled_report(tmp_path):
+    """The case that was broken, end to end through argv.
+
+    web.json on disk has to appear in the command the console builds, or the
+    report is assembled without it -- which is what happened."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "web.json").write_text('{"url": "https://example.com", '
+                                      '"findings": []}', encoding="utf-8")
+    (reports / "deps.json").write_text('{"findings": []}', encoding="utf-8")
+
+    state = gui.State(reports_dir=str(reports), report_format="html")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"], state)
+
+    assert "--web" in argv, "the web audit never reaches the report"
+    assert str(reports / "web.json") in argv
+    # And the one that already worked, so this does not pass by replacing it.
+    assert "--vuln" in argv
+    assert str(reports / "deps.json") in argv
+
+
+def test_a_report_file_that_does_not_exist_is_not_passed(tmp_path):
+    """Only files actually on disk. Naming a missing one would make the
+    assembly fail on a file the operator never produced."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "web.json").write_text('{"findings": []}', encoding="utf-8")
+
+    state = gui.State(reports_dir=str(reports), report_format="html")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"], state)
+
+    assert "--web" in argv
+    assert "--vuln" not in argv
+    assert "--code" not in argv
+    assert "--mail" not in argv

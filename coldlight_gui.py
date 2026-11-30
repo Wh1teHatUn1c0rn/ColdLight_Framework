@@ -659,15 +659,27 @@ REPORT_FORMATS = ("html", "md", "json")
 # would overstate what was examined.
 REPORT_FILES = ("deps", "code", "mail", "web")
 
-# The subset `engagement` can read back, and the flag it reads each with.
-# `web` is missing on purpose: engagement has no --web flag yet. Writing the
-# file anyway keeps the evidence; listing it here would make the assembly
-# fail on a flag that does not exist, which reads as the assembly being
-# broken. The window says which of the two a file is.
+# Every file a step writes, and the flag `engagement` reads it with.
+#
+# This map and REPORT_FILES above have to agree, and for two commits they did
+# not. `web` was left out when engagement had no --web flag, with a comment
+# saying so -- correct at the time, and then quietly wrong once the flag
+# existed. The console went on writing web.json and never passing it, so a
+# report assembled after a web audit silently had no web findings in it, and
+# did not say the web surface was unassessed either.
+#
+# A bare omission would have looked like a bug. The comment explaining it as
+# deliberate is what let it survive review, which is why the agreement is
+# now asserted by a test over both lists rather than described here:
+# test_gui.py::test_every_report_file_reaches_the_report. That test also
+# checks each flag exists on `engagement`, which is what makes the original
+# worry -- an assembly broken by a flag that is not there -- fail in CI
+# instead of on somebody's machine.
 REPORT_SOURCES = {
     "deps": "--vuln",
     "code": "--code",
     "mail": "--mail",
+    "web": "--web",
 }
 
 

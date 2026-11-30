@@ -154,6 +154,46 @@ All notable changes to ColdLight. Format loosely follows
   directory fails mysteriously on somebody else's machine, and the mystery is
   the expensive part.
 
+### Fixed
+- **The console wrote `web.json` and never gave it to the report.** A web
+  audit, a dependency scan, then *One report* -- and the website's findings
+  were not in the document. Worse than incomplete: the report did not say the
+  web surface had gone unassessed either, so it read as a finished assessment
+  with a whole category silently absent. That is the failure this framework
+  exists to refuse, in the deliverable.
+
+  Measured on a real run rather than described. Rebuilding the same report
+  from the same two files, with the fix:
+
+  | | the report produced | rebuilt |
+  | --- | --- | --- |
+  | a Web surface section | absent | present |
+  | the site that was audited | absent | present |
+  | the missing-CSP finding | absent | present |
+  | TLS versions that could not be tested | absent | present |
+  | "read, not probed" caveat | absent | present |
+  | any statement that the web surface was NOT ASSESSED | absent | n/a |
+
+  **The comment is why nobody saw it.** `REPORT_SOURCES` left `web` out with a
+  note saying so *on purpose*, because `engagement` had no `--web` flag and
+  naming one that did not exist would break the assembly. That was true when
+  it was written. `engagement` gained the flag two commits later and this map
+  was not revisited. A bare omission would have looked like a bug; one
+  documented as deliberate is what a reviewer reads and moves past.
+
+  A test in test_gui.py had pinned the gap too, and its name ended in
+  `..._cannot_be_assembled_yet`. The *yet* expired.
+
+  So the fix is not the one line. Two hand-written lists had to agree and
+  nothing made them, so the agreement is now derived from both sides: every
+  file a console step writes must be passed to the report, and every flag
+  named must exist on `engagement`. The second half turns the original fear --
+  an assembly broken by a flag that is not there -- from a run-time failure on
+  somebody's machine into a test failure in CI. Six probes, all firing.
+
+  Found by somebody using the app, not by reading it. The scan, the audit and
+  the assembly were each individually correct.
+
 ### Added
 - **`web audit` reaches `assess` and the ledger.** It had its own report
   category since it was wired in, but no stage in the orchestrator and no row
