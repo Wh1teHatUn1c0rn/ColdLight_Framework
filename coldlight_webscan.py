@@ -403,6 +403,11 @@ class Reply:
     content_type: str = ""
     error: str = ""
     final_url: str = ""
+    # Whether the response was longer than MAX_RESPONSE_BYTES, so that
+    # `body`, `length` and `digest` describe a prefix and not the response.
+    # A digest over a prefix cannot establish that two pages are the same,
+    # and a check that forgets this reports a HIGH against working code.
+    truncated: bool = False
 
     @property
     def ok(self) -> bool:
@@ -414,11 +419,25 @@ class Reply:
         return {"status": self.status, "reason": self.reason,
                 "length": self.length, "digest": self.digest[:16],
                 "content_type": self.content_type, "error": self.error,
-                "final_url": self.final_url}
+                "final_url": self.final_url, "truncated": self.truncated}
 
 
 def _digest(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+
+
+def _read_capped(stream) -> tuple[bytes, bool]:
+    """At most MAX_RESPONSE_BYTES of `stream`, and whether there was more.
+
+    One byte past the cap is read for the sole purpose of answering the
+    second question. Without it a 512 KiB prefix is indistinguishable from
+    a 512 KiB response, and the authorisation differential would go on
+    calling two pages identical on the strength of a prefix.
+    """
+    raw = stream.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        return raw[:MAX_RESPONSE_BYTES], True
+    return raw, False
 
 
 def _content_kind(content_type: str) -> str:
@@ -567,17 +586,17 @@ class _Session:
 
         try:
             with self.opener.open(request, timeout=self.config.timeout) as resp:
-                raw = resp.read(MAX_RESPONSE_BYTES)
-                reply = _reply_from(resp, raw, url)
+                raw, clipped = _read_capped(resp)
+                reply = _reply_from(resp, raw, url, truncated=clipped)
         except urllib.error.HTTPError as exc:
             # A 401/403/404 is an answer, not a failure: it is frequently the
             # answer the differential is looking for.
-            raw = b""
+            raw, clipped = b"", False
             try:
-                raw = exc.read(MAX_RESPONSE_BYTES)
+                raw, clipped = _read_capped(exc)
             except Exception:  # noqa: BLE001
                 pass
-            reply = _reply_from(exc, raw, url)
+            reply = _reply_from(exc, raw, url, truncated=clipped)
         except urllib.error.URLError as exc:
             return Reply(error=f"{type(exc).__name__}: {exc.reason}")
         except Exception as exc:  # noqa: BLE001
@@ -606,7 +625,8 @@ class _Session:
         return reply
 
 
-def _reply_from(resp, raw: bytes, url: str) -> Reply:
+def _reply_from(resp, raw: bytes, url: str, *,
+                truncated: bool = False) -> Reply:
     headers = {}
     try:
         headers = {k: v for k, v in resp.headers.items()}
@@ -623,6 +643,7 @@ def _reply_from(resp, raw: bytes, url: str) -> Reply:
         digest=_digest(body),
         content_type=content_type,
         final_url=getattr(resp, "url", "") or url,
+        truncated=truncated,
     )
 
 
@@ -723,7 +744,8 @@ def check_authorization(session: _Session) -> list[CheckResult]:
                         title=f"{other.name} was refused {owner.name}'s object",
                         url=url, identity=other.name,
                         detail=f"HTTP {reply.status}.", requests=1))
-                elif reply.ok and reply.digest == baseline.digest:
+                elif (reply.ok and reply.digest == baseline.digest
+                      and not (baseline.truncated or reply.truncated)):
                     out.append(CheckResult(
                         check=CHECK_AUTHORIZATION, outcome=OUTCOME_VULNERABLE,
                         severity="HIGH",
@@ -742,6 +764,36 @@ def check_authorization(session: _Session) -> list[CheckResult]:
                             f"{other.name}: HTTP {reply.status}, "
                             f"{reply.length} bytes, "
                             f"sha256 {reply.digest[:16]}",
+                        ],
+                        requests=1))
+                elif reply.ok and reply.digest == baseline.digest:
+                    # Equal digests over truncated bodies. The pages agree
+                    # on their first MAX_RESPONSE_BYTES and nothing here
+                    # knows what follows, so this cannot be called a leak.
+                    # Reported rather than dropped: it is not a pass either.
+                    out.append(CheckResult(
+                        check=CHECK_AUTHORIZATION,
+                        outcome=OUTCOME_INCONCLUSIVE,
+                        severity="LOW",
+                        title=(f"{other.name} received the same first "
+                               f"{MAX_RESPONSE_BYTES // 1024} KiB as "
+                               f"{owner.name}'s object"),
+                        url=url, identity=other.name,
+                        detail=(f"Both responses were longer than this "
+                                f"scanner reads, so the comparison covered "
+                                f"a prefix and not the response. A prefix "
+                                f"match is what a shared page header looks "
+                                f"like AND what a leak looks like. Fetch "
+                                f"both responses in full and compare them, "
+                                f"or narrow the URL to the part that "
+                                f"differs per identity."),
+                        evidence=[
+                            f"{owner.name}: HTTP {baseline.status}, first "
+                            f"{baseline.length} bytes, sha256 "
+                            f"{baseline.digest[:16]} (truncated)",
+                            f"{other.name}: HTTP {reply.status}, first "
+                            f"{reply.length} bytes, sha256 "
+                            f"{reply.digest[:16]} (truncated)",
                         ],
                         requests=1))
                 elif reply.ok:
@@ -944,7 +996,23 @@ def check_session(session: _Session) -> list[CheckResult]:
                     f"and did not pass."),
             requests=2)]
 
-    if pre is not None and pre == post:
+    if pre is None:
+        return [CheckResult(
+            check=CHECK_SESSION, outcome=OUTCOME_INCONCLUSIVE,
+            title="No pre-login session identifier was observed",
+            url=login.url,
+            detail=(f"The pre-login response set no {login.cookie} cookie, "
+                    f"so there was no earlier value for the post-login one "
+                    f"to be compared against. Whether the identifier "
+                    f"rotates is unanswered: it was not tested and it did "
+                    f"not pass. A response that sets several cookies in "
+                    f"separate Set-Cookie headers is one way to arrive "
+                    f"here, as is an application that issues its session "
+                    f"only once credentials are presented."),
+            requests=2)]
+
+    # `pre` cannot be None past the guard above.
+    if pre == post:
         return [CheckResult(
             check=CHECK_SESSION, outcome=OUTCOME_VULNERABLE, severity="MEDIUM",
             title="The session identifier survived the login unchanged",

@@ -996,3 +996,155 @@ def test_a_full_report_carries_the_probe_and_its_limitations(tmp_path):
     # And still no data or credentials.
     assert "GBP 42.00" not in document
     assert "alice-secret-token" not in document
+
+
+# ---------------------------------------------------------------------------
+# A prefix is not a response
+#
+# The differential compares sha256 digests of bodies read with a 512 KiB cap.
+# Nothing recorded that a cap had been hit, so two responses agreeing on
+# their first 512 KiB were reported VULNERABLE at HIGH and described as
+# "byte-identical", with a byte count that was really the cap.
+#
+# The page that triggers it is a CORRECT one: a large shared template with
+# the per-user part near the end. Same family as
+# test_correctly_escaped_output_is_not_a_finding -- a confident HIGH against
+# code that is already right.
+# ---------------------------------------------------------------------------
+
+BIG_CHROME = "<html><body>" + ("<div class=chrome></div>" * 30000)
+
+
+def _sound_but_huge(method, query, cookie, url):
+    """Correct per-identity rendering, differing only after the cap."""
+    if "session=" not in cookie:
+        return FakeReply(401, "no", {}, url)
+    who = "alice" if "alice" in cookie else "bob"
+    return FakeReply(200,
+                     f"{BIG_CHROME}<p>account holder: {who}</p></body></html>",
+                     {"Content-Type": "text/html"}, url)
+
+
+def _differs_early_and_huge(method, query, cookie, url):
+    """Differs inside the cap, and is still too long to read fully."""
+    if "session=" not in cookie:
+        return FakeReply(401, "no", {}, url)
+    who = "alice" if "alice" in cookie else "bob"
+    return FakeReply(200,
+                     f"<html><body><h1>{who}</h1>{BIG_CHROME}</body></html>",
+                     {"Content-Type": "text/html"}, url)
+
+
+def test_a_prefix_match_on_a_truncated_body_is_not_a_finding(tmp_path):
+    """The false HIGH this guard exists for.
+
+    Both identities receive their own correctly scoped page. The pages share
+    a template longer than the scanner reads, so the digests match on a
+    prefix. Reporting that as a leak sends somebody to fix working
+    authorisation and discredits every other row in the report.
+    """
+    app = FakeApp(**{"/api/orders/1001": _sound_but_huge})
+    result, _ = run(tmp_path, app=app)
+
+    assert findings_by_check(result).get(ws.CHECK_AUTHORIZATION, []) == [], (
+        "a shared page template was reported as one identity reading "
+        "another's object")
+
+    prefix_results = [r for r in result.results
+                      if r.check == ws.CHECK_AUTHORIZATION
+                      and "KiB" in r.title]
+    assert len(prefix_results) == 1
+    assert prefix_results[0].outcome == ws.OUTCOME_INCONCLUSIVE
+    assert "prefix and not the response" in prefix_results[0].detail
+    # Not silently dropped either: it is not a pass.
+    assert all("truncated" in item
+               for item in prefix_results[0].evidence)
+
+
+def test_two_truncated_pages_that_differ_are_still_a_different_page(tmp_path):
+    """Truncation only undermines the EQUALITY conclusion.
+
+    If two bodies differ inside the part that was read, they differ --
+    that result stays sound, and narrowing it to "cannot tell" would throw
+    away a real answer.
+    """
+    app = FakeApp(**{"/api/orders/1001": _differs_early_and_huge})
+    result, _ = run(tmp_path, app=app)
+
+    different = [r for r in result.results
+                 if r.check == ws.CHECK_AUTHORIZATION
+                 and "a different page" in r.title]
+    assert len(different) == 1
+    assert different[0].outcome == ws.OUTCOME_INCONCLUSIVE
+    assert "KiB" not in different[0].title
+
+
+def test_a_reply_says_when_it_holds_only_part_of_the_response(tmp_path):
+    """The flag the comparison rests on.
+
+    Set on the Reply rather than inferred from the length, because
+    `len(body) == the cap` is also what a response exactly that long looks
+    like.
+    """
+    app = FakeApp(**{"/api/orders/1001": _sound_but_huge})
+    result, _ = run(tmp_path, app=app)
+
+    assert result.results, "nothing ran"
+    # And it reaches the JSON, so a reader can see the comparison was
+    # partial without re-running the scan.
+    blob = ws.json_report(result)
+    assert "truncated" in str(blob)
+
+
+def test_the_reply_flag_is_set_only_when_there_was_more_to_read():
+    """Byte-exact, both sides of the boundary."""
+    import io
+
+    class _Stream(io.BytesIO):
+        pass
+
+    exactly = _Stream(b"x" * ws.MAX_RESPONSE_BYTES)
+    raw, clipped = ws._read_capped(exactly)
+    assert len(raw) == ws.MAX_RESPONSE_BYTES
+    assert clipped is False, "a response exactly at the cap is complete"
+
+    over = _Stream(b"x" * (ws.MAX_RESPONSE_BYTES + 1))
+    raw, clipped = ws._read_capped(over)
+    assert len(raw) == ws.MAX_RESPONSE_BYTES
+    assert clipped is True
+
+
+# ---------------------------------------------------------------------------
+# Rotation has to be observed, not assumed
+# ---------------------------------------------------------------------------
+
+def _cookie_only_after_login(method, query, cookie, url):
+    """No session before the login; one afterwards.
+
+    Common, and it used to be reported as RESISTED -- "the session
+    identifier changed on login" -- on the strength of a comparison that
+    never happened.
+    """
+    if method == "POST":
+        return FakeReply(200, "ok",
+                         {"Set-Cookie": "session=NEW-1; Path=/"}, url)
+    return FakeReply(200, "<form></form>", {}, url)
+
+
+def test_no_pre_login_cookie_is_not_reported_as_rotation(tmp_path):
+    """An unobserved condition is never a pass.
+
+    With no pre-login value there is nothing the post-login one can be
+    compared against, so fixation is unanswered -- not resisted.
+    """
+    app = FakeApp(**{"/login": _cookie_only_after_login})
+    result, _ = run(tmp_path, app=app)
+
+    session = [r for r in result.results if r.check == ws.CHECK_SESSION]
+    assert len(session) == 1
+    assert session[0].outcome == ws.OUTCOME_INCONCLUSIVE, (
+        "a login with no pre-login identifier was reported as rotation")
+    assert "No pre-login session identifier" in session[0].title
+    assert "not tested and it did not pass" in session[0].detail
+    assert outcomes(result).get((ws.CHECK_SESSION,
+                                 ws.OUTCOME_RESISTED), 0) == 0
