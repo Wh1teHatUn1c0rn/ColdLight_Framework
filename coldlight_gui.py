@@ -1043,7 +1043,7 @@ def launch(argv: list[str] | None = None) -> int:
         import queue
         import threading
         import tkinter as tk
-        from tkinter import filedialog, scrolledtext, ttk
+        from tkinter import filedialog, ttk
     except Exception as exc:                        # pragma: no cover - env
         print(f"The console needs tkinter, which is not available here: {exc}")
         print("On Debian/Ubuntu: sudo apt install python3-tk")
@@ -1105,9 +1105,24 @@ def launch(argv: list[str] | None = None) -> int:
     # --- output, shared by every step --------------------------------------
     out_frame = ttk.LabelFrame(root, text="Output", padding=6)
     out_frame.pack(fill="both", expand=True, padx=10, pady=4, side="bottom")
-    out = scrolledtext.ScrolledText(out_frame, height=11, wrap="none",
-                                    state="disabled")
-    out.pack(fill="both", expand=True)
+    # Not ScrolledText: it only ever adds a vertical bar, so with
+    # wrap="none" any line wider than the pane was unreadable AND
+    # unreachable. The console's own greeting was the first thing it cut
+    # off, and this pane is where scan results and long paths land.
+    #
+    # wrap="none" stays on purpose -- the ledger's columns and the
+    # recommended DNS records are worth more unfolded than wrapped. What
+    # was missing is the bar, which both reaches the rest of the line and
+    # is the only hint that there is any.
+    out = tk.Text(out_frame, height=11, wrap="none", state="disabled")
+    out_y = ttk.Scrollbar(out_frame, orient="vertical", command=out.yview)
+    out_x = ttk.Scrollbar(out_frame, orient="horizontal", command=out.xview)
+    out.configure(yscrollcommand=out_y.set, xscrollcommand=out_x.set)
+    out_frame.rowconfigure(0, weight=1)
+    out_frame.columnconfigure(0, weight=1)
+    out.grid(row=0, column=0, sticky="nsew")
+    out_y.grid(row=0, column=1, sticky="ns")
+    out_x.grid(row=1, column=0, sticky="ew")
 
     status = ttk.Label(root, text="", anchor="w", padding=(12, 2))
     status.pack(fill="x", side="bottom")
@@ -1541,9 +1556,11 @@ def launch(argv: list[str] | None = None) -> int:
         state.report_out = fields["report_out"].get()
 
     say("ColdLight console.")
-    say("Each step prints the exact command it is about to run, with any "
-        "passwords hidden, then the command's own output. Nothing happens "
-        "until you press a button.")
+    say("Each step prints the exact command it is about to run, then the "
+        "command's own output. Nothing happens until you press a button.")
+    say("The collector's two tokens are not in that command -- they travel "
+        "in the environment, so they are not left in the process list for "
+        "other accounts on this machine to read.")
     say("If a step cannot run yet it will say what is missing rather than "
         "doing nothing.")
     say("")

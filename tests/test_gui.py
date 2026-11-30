@@ -1348,3 +1348,45 @@ def test_the_launch_hands_the_environment_to_the_child():
     assert "env=child_env(step, state)" in source, (
         "the console builds a child environment and never hands it to "
         "Popen, so the collector would be started with neither token")
+
+
+def test_the_console_does_not_claim_to_hide_passwords():
+    """The sentence that went stale in four places.
+
+    docs/console.md, the README and this module all said the command is
+    printed "with any passwords hidden". Since the collector's tokens moved
+    into the environment there is nothing in the command to hide, and the
+    copy inside the window is the only one a user of the console reads.
+
+    Asserted as an absence because that is what went wrong: three of the
+    four were corrected and the fourth was found by launching the app and
+    reading its own greeting.
+    """
+    source = (ROOT / "coldlight_gui.py").read_text(encoding="utf-8")
+    assert "passwords hidden" not in source, (
+        "the console still advertises a protection it no longer needs; the "
+        "tokens are not in the command at all")
+
+
+def test_the_output_pane_can_reach_a_line_wider_than_itself():
+    """A line nobody can scroll to is a line nobody can read.
+
+    The pane used ScrolledText, which only ever adds a vertical bar, with
+    wrap="none" -- so anything wider than the window was both invisible and
+    unreachable, starting with the console's own greeting. wrap="none" is
+    kept deliberately for the ledger's columns, so the horizontal bar is
+    what makes that safe.
+
+    Checked against the source: a headless test run has no display, so the
+    widget itself cannot be built here.
+    """
+    source = (ROOT / "coldlight_gui.py").read_text(encoding="utf-8")
+
+    assert "scrolledtext" not in source, (
+        "ScrolledText is back; it provides no horizontal scrollbar")
+    assert 'orient="horizontal", command=out.xview' in source, (
+        "the output pane has no horizontal scrollbar, so a line wider than "
+        "the pane cannot be reached")
+    assert 'xscrollcommand=out_x.set' in source, (
+        "the scrollbar exists but the text widget does not drive it, so it "
+        "will never move")
