@@ -82,6 +82,21 @@ CHECK_AUTHORIZATION = "authorization"
 CHECK_ANONYMOUS = "anonymous"
 CHECK_REFLECTION = "reflection"
 CHECK_SESSION = "session"
+
+# Every behaviour this module probes, and the scope-file section that turns
+# it on. One table, because the number of behaviours the class covers is
+# the denominator the assurance ledger reports -- and four `if`s spread
+# through run_scan are not a number anything can read.
+#
+# It used to be four `if`s, and the ledger counted whatever had run instead,
+# so a run that attempted one behaviour reported coverage of 1 of 1 and read
+# ASSESSED next to a class description promising four.
+CHECKS_COVERED: tuple[tuple[str, str], ...] = (
+    (CHECK_ANONYMOUS, "authenticated_only"),
+    (CHECK_AUTHORIZATION, "identities"),
+    (CHECK_REFLECTION, "reflect"),
+    (CHECK_SESSION, "login"),
+)
 CHECKS = (CHECK_AUTHORIZATION, CHECK_ANONYMOUS, CHECK_REFLECTION,
           CHECK_SESSION)
 
@@ -490,6 +505,13 @@ class ScanRun:
     canary: str = ""
     # Checks that were configured but produced nothing at all, and why.
     not_run: list[str] = field(default_factory=list)
+    # Behaviours nothing in the scope file configured, so they were never
+    # attempted. Deliberately separate from `not_run`: "configured and
+    # produced nothing" and "never asked for" are different statements, and
+    # collapsing them would lose the one the ledger needs.
+    not_configured: list[str] = field(default_factory=list)
+    # Which of CHECKS_COVERED this configuration asked for.
+    attempted: list[str] = field(default_factory=list)
 
     @property
     def established(self) -> bool:
@@ -1089,15 +1111,18 @@ def run_scan(scope: scope_mod.Scope, *, config: ScanConfig | None = None,
 
     # A configured check that produced no result at all has to say so. The
     # alternative is a report whose silence reads as a pass.
-    configured = set()
-    if config.authenticated_only:
-        configured.add(CHECK_ANONYMOUS)
-    if config.identities:
-        configured.add(CHECK_AUTHORIZATION)
-    if config.reflect:
-        configured.add(CHECK_REFLECTION)
-    if config.login:
-        configured.add(CHECK_SESSION)
+    configured = {check for check, section in CHECKS_COVERED
+                  if getattr(config, section, None)}
+    run.attempted = sorted(configured)
+
+    # What nobody asked for. A site with no login cannot support three of
+    # these four, which is a fine reason not to run them and not a reason
+    # for the report to read as though they passed.
+    for check in sorted({c for c, _ in CHECKS_COVERED} - configured):
+        run.not_configured.append(
+            f"{check}: nothing in the scope file configures it, so it was "
+            f"never attempted -- unknown rather than acceptable")
+
     produced = {r.check for r in run.results}
     for check in sorted(configured - produced):
         run.not_run.append(
@@ -1213,6 +1238,7 @@ def notes(run: ScanRun) -> list[str]:
                if len(inconclusive) > 6 else "")
             + ". Each needs somebody who knows the application to look.")
     out.extend(run.not_run)
+    out.extend(run.not_configured)
     if run.dry_run:
         out.append("This was a dry run: the plan was printed and no request "
                    "was sent, so nothing at all was tested.")
@@ -1355,6 +1381,13 @@ def json_report(run: ScanRun, scope: scope_mod.Scope | None = None) -> dict:
         "severity_counts": severity_counts(items),
         "notes": notes(run),
         "not_run": list(run.not_run),
+        # What this class covers, and what this run asked for. The ledger
+        # reports the fraction, so the denominator has to come from the
+        # module that defines the behaviours rather than from whatever a
+        # particular run happened to do.
+        "behaviours_covered": len(CHECKS_COVERED),
+        "behaviours_attempted": list(run.attempted),
+        "not_configured": list(run.not_configured),
         # This probing covers part of a class that stays external. Named so
         # the ledger does not have to infer it.
         "ledger_class": "web_app_probe",

@@ -124,6 +124,20 @@ authorisation rule that is wrong rather than missing.
 A clean `web_app_probe` row sitting beside a NOT ASSESSED `web_app` row is
 not a gap in the report. It is the report working.
 
+**Configuring some of the four is normal, and the row says so.** A site with
+no accounts cannot support the authorisation differential, the login-only
+check or the session comparison, so a scope file for one configures the
+reflection check alone. The ledger then reads `PARTIAL` with the fraction —
+`1/4` — and names each behaviour nothing configured, as unknown rather than
+acceptable.
+
+It did not always. The denominator used to be the number of checks that ran,
+which can never be smaller than the numerator, so a run covering one
+behaviour reported `1/1` and read `ASSESSED` next to the paragraph above
+promising four. That was found by running this against a real site rather
+than by reading it: every test fixture configured all four, so every test
+was 4 of 4 and nothing could see it.
+
 ### Configuration
 
 `webscan` reads a `[webscan]` section from the same scope file the gate uses.

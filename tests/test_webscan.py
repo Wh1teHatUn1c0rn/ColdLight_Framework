@@ -1214,3 +1214,164 @@ def test_no_pre_login_cookie_is_not_reported_as_rotation(tmp_path):
     assert "not tested and it did not pass" in session[0].detail
     assert outcomes(result).get((ws.CHECK_SESSION,
                                  ws.OUTCOME_RESISTED), 0) == 0
+
+
+# ---------------------------------------------------------------------------
+# How much of the class a run actually covered
+#
+# The ledger used the number of checks that ran as the denominator, so it
+# could never be smaller than the numerator: a run that attempted one of
+# four behaviours reported 1 of 1 and read ASSESSED, beside a class
+# description promising four.
+#
+# Invisible to every test, because FULL configures all four and every test
+# used FULL. A site with no login can only configure one, and that is the
+# ordinary case rather than an edge one -- found by running this against a
+# real portfolio site, not by reading it.
+# ---------------------------------------------------------------------------
+
+REFLECT_ONLY = f"""
+[webscan]
+delay_ms = 0
+
+[[webscan.reflect]]
+url = "{HOST}/quiet"
+params = ["q"]
+"""
+
+
+def test_every_check_this_module_defines_is_in_the_covered_table():
+    """The count is load bearing now, so the table has to be complete.
+
+    A fifth behaviour added as a CHECK_ constant and forgotten here would
+    leave the denominator at four and overstate coverage again.
+    """
+    constants = {value for name, value in vars(ws).items()
+                 if name.startswith("CHECK_") and isinstance(value, str)}
+    tabled = {check for check, _ in ws.CHECKS_COVERED}
+    assert constants == tabled, (
+        f"CHECK_ constants and CHECKS_COVERED disagree: "
+        f"{constants ^ tabled}")
+
+
+def test_every_table_entry_names_a_real_configuration_section(tmp_path):
+    """A typo in a section name is silent and total.
+
+    getattr(config, section, None) returns None for a name that does not
+    exist, so the behaviour would read as never configured on every run and
+    the row would be PARTIAL for ever, with no error anywhere.
+    """
+    config = ws.scan_config(scope_file(tmp_path, FULL))
+    for check, section in ws.CHECKS_COVERED:
+        assert hasattr(config, section), (
+            f"CHECKS_COVERED maps {check} to {section!r}, which is not a "
+            f"field of ScanConfig")
+
+
+def test_a_behaviour_nothing_configures_is_recorded_as_never_attempted(
+        tmp_path):
+    """Different from `not_run`, which means configured and silent.
+
+    Both belong in the report and they are not the same sentence, so they
+    are kept apart.
+    """
+    result, _ = run(tmp_path, REFLECT_ONLY)
+
+    assert result.attempted == [ws.CHECK_REFLECTION]
+    assert len(result.not_configured) == 3
+    for check in (ws.CHECK_ANONYMOUS, ws.CHECK_AUTHORIZATION,
+                  ws.CHECK_SESSION):
+        assert any(item.startswith(check) for item in result.not_configured)
+    assert result.not_run == [], "nothing configured was left unproduced"
+
+    # And it reaches the prose a reader actually sees.
+    joined = " ".join(ws.notes(result))
+    assert "never attempted" in joined
+    assert "unknown rather than acceptable" in joined
+
+
+def test_a_partial_configuration_does_not_read_as_assessed(tmp_path):
+    """The regression, end to end through the ledger.
+
+    One behaviour of four, on a site that cannot support the other three.
+    ASSESSED would tell a reader the class was examined.
+    """
+    import json
+
+    result, _ = run(tmp_path, REFLECT_ONLY)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "webscan.json").write_text(json.dumps(ws.json_report(result)),
+                                      encoding="utf-8")
+
+    row = {e.key: e for e in asr.build_ledger(out).entries}["web_app_probe"]
+
+    assert row.status == asr.STATUS_PARTIAL, (
+        f"a run that attempted one of four behaviours reads {row.status}")
+    assert (row.checked, row.total) == (1, 4), (
+        f"coverage reads {row.checked}/{row.total}; the denominator must be "
+        f"what the class covers, not what happened to run")
+    assert "never attempted" in row.reason
+
+
+def test_a_full_configuration_still_reads_assessed(tmp_path):
+    """So the fix is not just "everything is PARTIAL now".
+
+    All four behaviours configured and decided has to remain a clean row,
+    or the ledger stops distinguishing a thorough run from a narrow one.
+    """
+    import json
+
+    # A sound application: nothing fires, every check decides.
+    app = FakeApp(**{
+        "/api/orders/1001": lambda m, q, c, u: (
+            FakeReply(200, ALICE_ORDER, {"Content-Type": "text/html"}, u)
+            if "alice" in c else FakeReply(403, "not yours", {}, u)),
+        "/api/customers": lambda m, q, c, u: FakeReply(401, "no", {}, u),
+        "/search": lambda m, q, c, u: FakeReply(
+            200, "<html><body>nothing here</body></html>",
+            {"Content-Type": "text/html"}, u),
+        "/safe-search": lambda m, q, c, u: FakeReply(
+            200, "<html><body>nothing here</body></html>",
+            {"Content-Type": "text/html"}, u),
+        "/login": lambda m, q, c, u: FakeReply(
+            200, "ok",
+            {"Set-Cookie": f"session={'NEW' if m == 'POST' else 'PRE'}-1"},
+            u),
+    })
+    result, _ = run(tmp_path, app=app)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "webscan.json").write_text(json.dumps(ws.json_report(result)),
+                                      encoding="utf-8")
+
+    row = {e.key: e for e in asr.build_ledger(out).entries}["web_app_probe"]
+
+    assert row.total == 4
+    assert sorted(result.attempted) == sorted(
+        check for check, _ in ws.CHECKS_COVERED)
+
+
+def test_a_report_that_states_no_coverage_reads_partial(tmp_path):
+    """An older artifact, from before the probe declared its own coverage.
+
+    A fraction nobody recorded is unknown, and unknown is not a pass -- so
+    the row is PARTIAL and says why, rather than inheriting the old
+    behaviour of counting whatever ran.
+    """
+    import json
+
+    result, _ = run(tmp_path)
+    data = ws.json_report(result)
+    del data["behaviours_covered"]          # as an older version wrote it
+    data.pop("behaviours_attempted", None)
+    data.pop("not_configured", None)
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "webscan.json").write_text(json.dumps(data), encoding="utf-8")
+
+    row = {e.key: e for e in asr.build_ledger(out).entries}["web_app_probe"]
+
+    assert row.status == asr.STATUS_PARTIAL
+    assert "coverage is unknown" in row.reason

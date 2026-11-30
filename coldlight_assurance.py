@@ -1055,12 +1055,27 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
         checks = 0
         undetermined: list[str] = []
         established = False
+        covered = 0
+        attempted: set[str] = set()
+        unstated = False
         for path in webscan_files:
             data = _load(path)
             findings += len(data.get("findings") or [])
             entries = data.get("checks") or []
             checks += len(entries)
             established = established or bool(data.get("established"))
+            # How many behaviours the probe covers, from the probe itself.
+            # Counting the checks that ran instead made the denominator
+            # equal to the numerator, so a run that attempted one of four
+            # reported 1 of 1 and read ASSESSED.
+            declared = int(data.get("behaviours_covered", 0) or 0)
+            if declared:
+                covered = max(covered, declared)
+                attempted.update(data.get("behaviours_attempted") or [])
+            else:
+                unstated = True
+            for item in data.get("not_configured") or []:
+                undetermined.append(str(item))
             for item in entries:
                 if isinstance(item, dict) \
                         and item.get("outcome") == "INCONCLUSIVE":
@@ -1075,13 +1090,22 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                 reason="a probe report is present but no check reached the "
                        "application, so nothing was established"))
         else:
+            if unstated:
+                # A report from before the probe stated its own coverage.
+                # Read as PARTIAL, not ASSESSED: a fraction nobody recorded
+                # is unknown, and unknown is not a pass.
+                undetermined.append(
+                    "a probe report does not state how many of this class's "
+                    "behaviours it attempted, so its coverage is unknown")
             shown = undetermined[:4]
             more = (f"; and {len(undetermined) - 4} more"
                     if len(undetermined) > 4 else "")
             ledger.entries.append(_entry(
                 "web_app_probe",
                 STATUS_PARTIAL if undetermined else STATUS_ASSESSED,
-                findings=findings, checked=checks, total=checks,
+                findings=findings,
+                checked=len(attempted) if covered else checks,
+                total=covered or checks,
                 reason=(f"could not be decided: {'; '.join(shown)}{more}"
                         if undetermined else "")))
     else:
