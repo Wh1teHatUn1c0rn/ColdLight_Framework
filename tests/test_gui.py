@@ -1025,3 +1025,188 @@ def test_a_report_file_that_does_not_exist_is_not_passed(tmp_path):
     assert "--vuln" not in argv
     assert "--code" not in argv
     assert "--mail" not in argv
+
+
+# ---------------------------------------------------------------------------
+# The direction that was missing
+#
+# The two guards above both run outward from REPORT_SOURCES: every key has a
+# flag, every flag exists on `engagement`. Neither can see a findings source
+# `engagement` accepts that the console never passes -- so when engagement
+# gained --ai, --webscan, --web-import, --probe, --history and --ioc, six of
+# its ten sources were dropped by the assembly and the whole suite stayed
+# green. A report built from the window after a webscan contained no web
+# application findings and did not say the area was unassessed.
+#
+# Derived from the parser, not listed, because a list here is the same thing
+# that went stale in the module twice.
+# ---------------------------------------------------------------------------
+
+def _engagement_findings_flags():
+    """Every flag `engagement` reads a findings file from.
+
+    Structural rather than named: a findings source is a repeatable option
+    taking a JSON path, which is `action="append"` with `metavar="JSON"`.
+    Picking them out by signature is what makes a NEW source fail this test
+    on the commit that adds it, which a hand-written list cannot do.
+    """
+    import argparse
+
+    import coldlight
+
+    for action in coldlight.build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            engagement = action.choices["engagement"]
+            return {option
+                    for item in engagement._actions
+                    if isinstance(item, argparse._AppendAction)
+                    and item.metavar == "JSON"
+                    for option in item.option_strings}
+    raise AssertionError("no subparsers on the top-level parser")
+
+
+def test_every_engagement_findings_flag_is_carried():
+    """A findings source the report can read and the console never hands it.
+
+    This is the failure the other two cannot see. The console writes or finds
+    the evidence, never passes it, and the deliverable neither holds those
+    findings nor admits the area went unexamined -- which is the one outcome
+    this project exists to prevent.
+    """
+    dropped = _engagement_findings_flags() - set(gui.REPORT_SOURCES.values())
+    assert not dropped, (
+        f"`engagement` reads findings from {sorted(dropped)} and the console "
+        f"never passes them. Add a name to REPORT_SOURCES for each, or a "
+        f"file sitting in the reports folder is found and silently left out "
+        f"of the report.")
+
+
+def test_the_console_names_no_flag_engagement_will_not_read():
+    """The same equality from the other side.
+
+    Kept separate from the test above so a failure says which way round the
+    disagreement is: a flag named here that engagement does not read is a
+    typo or a removed option, not a missing source.
+    """
+    invented = set(gui.REPORT_SOURCES.values()) - _engagement_findings_flags()
+    assert not invented, (
+        f"REPORT_SOURCES names {sorted(invented)}, which `engagement` does "
+        f"not accept as a findings file.")
+
+
+def test_the_findings_signature_does_not_catch_the_near_misses():
+    """What keeps the signature above honest.
+
+    Two options on `engagement` look almost like findings sources and are
+    not. `--scope` is repeatable but takes an in-scope item, not a file.
+    `--vex` takes a JSON path but is single-valued, and it is triage: it
+    moves findings OUT of the count. If either ever matched, the console
+    would start carrying it as evidence, so the exclusion is asserted rather
+    than assumed.
+    """
+    flags = _engagement_findings_flags()
+    assert "--scope" not in flags, (
+        "--scope now looks like a findings source. It carries an in-scope "
+        "item, not a path; the console must not pass a file for it.")
+    assert "--vex" not in flags, (
+        "--vex now looks like a findings source. A VEX file is triage -- it "
+        "moves findings to an appendix -- so carrying it as findings would "
+        "invert what it is for.")
+    # And the signature still finds the real ones, so this cannot pass by
+    # matching nothing at all.
+    assert {"--vuln", "--web", "--webscan", "--ioc"} <= flags
+
+
+def test_an_artifact_no_step_writes_is_still_assembled(tmp_path):
+    """The case this all exists for.
+
+    `webscan` and `web import` are deliberately not steps in this window --
+    neither can be driven from a Browse button. That is a reason not to run
+    them here, never a reason to leave their findings out of the report an
+    operator assembles here.
+    """
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    for name in ("webscan", "webimport", "ioc", "probe", "history", "ai"):
+        (reports / f"{name}.json").write_text('{"findings": []}',
+                                              encoding="utf-8")
+
+    state = gui.State(reports_dir=str(reports), report_format="html")
+    argv = gui.argv_for(gui.STEPS_BY_KEY["engagement"], state)
+
+    for flag, name in (("--webscan", "webscan"),
+                       ("--web-import", "webimport"),
+                       ("--ioc", "ioc"),
+                       ("--probe", "probe"),
+                       ("--history", "history"),
+                       ("--ai", "ai")):
+        assert flag in argv, f"{name}.json was found and then dropped"
+        assert argv[argv.index(flag) + 1] == str(reports / f"{name}.json")
+
+
+def test_two_names_may_share_one_repeatable_flag(tmp_path):
+    """deps.json is this window's name, vuln.json is the README's.
+
+    Both describe the same `scan deps` report, and every findings flag is
+    repeatable, so both are passed when both exist. Dropping one because the
+    other was already named would lose a real report over a filename.
+    """
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "deps.json").write_text('{"findings": []}', encoding="utf-8")
+    (reports / "vuln.json").write_text('{"findings": []}', encoding="utf-8")
+
+    argv = gui.assembled_sources(str(reports))
+
+    assert argv.count("--vuln") == 2, argv
+    assert str(reports / "deps.json") in argv
+    assert str(reports / "vuln.json") in argv
+
+
+def test_the_two_path_questions_stay_apart(tmp_path):
+    """`report_path` answers where a STEP writes; `artifact_path` whether a
+    findings file of some name would be there. Routing both through the
+    REPORT_FILES guard is what made every carried-but-not-written source
+    resolve to None and vanish from the assembly.
+    """
+    folder = str(tmp_path)
+
+    # Carried, but no step writes it: there is a path to look for...
+    assert gui.artifact_path(folder, "webscan") is not None
+    # ...and no step that writes one.
+    assert gui.report_path(folder, "webscan") is None
+
+    # A step that does write: both agree.
+    assert gui.report_path(folder, "web") == gui.artifact_path(folder, "web")
+
+    # A lookup writes nothing, whichever question is asked of the step.
+    assert gui.report_path(folder, "cve") is None
+
+    # No folder set, no path.
+    assert gui.artifact_path("", "webscan") is None
+    assert gui.artifact_path("   ", "webscan") is None
+
+
+def test_the_console_doc_lists_the_names_the_console_looks_for():
+    """docs/console.md is where an operator learns which filenames get
+    picked up, and the assembly matches on the name -- so a file called
+    `scan.json` is skipped however good the findings in it are.
+
+    Held against REPORT_SOURCES in both directions. A name only in the code
+    is a report nobody knows to produce; a name only in the doc is one they
+    will produce and the window will quietly ignore.
+    """
+    path = ROOT / "docs" / "console.md"
+    if not path.is_file():
+        pytest.skip("no docs/: not running from a checkout")
+    doc = path.read_text(encoding="utf-8")
+    cells = {line.split("|")[1].strip() for line in doc.splitlines()
+             if line.startswith("| `") and ".json`" in line}
+    documented = {name.strip("`")
+                  for cell in cells for name in cell.split(", ")}
+    expected = {f"{name}.json" for name in gui.REPORT_SOURCES}
+
+    assert documented == expected, (
+        f"docs/console.md and REPORT_SOURCES disagree.\n"
+        f"  in the code, not in the doc: {sorted(expected - documented)}\n"
+        f"  in the doc, not in the code: {sorted(documented - expected)}")

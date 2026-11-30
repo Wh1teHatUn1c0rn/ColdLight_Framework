@@ -38,12 +38,37 @@ path** of the file once it exists:
     report written: C:\projects\site\reports\deps.json
 ```
 
-*One report* then assembles whatever is in the folder into a single
+*One report* then assembles the findings files in that folder into a single
 HTML, Markdown or JSON document. It names only the files that are actually
 there, so a scan you have not run yet is a missing section rather than a
 crash. The HTML carries each finding's severity, its CWE, **and the file path
 it was found in** — which is the thing you want when the question is "where
 is this".
+
+It also carries reports this window cannot produce itself. The reports
+folder is the handover point between the window and the command line, so a
+findings file you leave there is read whether or not a button here wrote it:
+
+| file in the reports folder | written by |
+| --- | --- |
+| `deps.json`, `vuln.json` | `scan deps`, `scan sbom` |
+| `code.json` | `scan code` |
+| `web.json` | `web audit` |
+| `mail.json` | `mail audit` |
+| `ai.json` | `scan ai` |
+| `webscan.json` | `webscan` |
+| `webimport.json` | `web import` |
+| `probe.json` | `probe` |
+| `history.json` | `scan history` |
+| `ioc.json` | `scan ioc` |
+
+Only those names, so an unrelated `.json` left in the folder is not read as
+findings. Six of the ten were understood by `engagement` and not by this
+window, which meant the window could find such a file and assemble the
+report without it -- carrying neither those findings nor any note that the
+area had gone unexamined. Both directions are now asserted against the
+command-line parser itself, because the previous attempt at this was a
+comment, and the comment is what went out of date.
 
 Lookups — one CVE, a product search, the KEV catalogue — deliberately write
 nothing. They answer a question about the world, not about your system, so

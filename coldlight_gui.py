@@ -659,28 +659,81 @@ REPORT_FORMATS = ("html", "md", "json")
 # would overstate what was examined.
 REPORT_FILES = ("deps", "code", "mail", "web")
 
-# Every file a step writes, and the flag `engagement` reads it with.
+# Every findings file the assembly will carry, and the flag `engagement`
+# reads it with.
 #
-# This map and REPORT_FILES above have to agree, and for two commits they did
-# not. `web` was left out when engagement had no --web flag, with a comment
-# saying so -- correct at the time, and then quietly wrong once the flag
-# existed. The console went on writing web.json and never passing it, so a
-# report assembled after a web audit silently had no web findings in it, and
-# did not say the web surface was unassessed either.
+# A superset of REPORT_FILES, and the difference is the point: REPORT_FILES
+# is what this window RUNS, this map is what it CARRIES. The reports folder
+# is the handover point between the window and the command line, so a
+# `webscan.json` an operator produced themselves and dropped in it was put
+# there to be used.
 #
-# A bare omission would have looked like a bug. The comment explaining it as
-# deliberate is what let it survive review, which is why the agreement is
-# now asserted by a test over both lists rather than described here:
-# test_gui.py::test_every_report_file_reaches_the_report. That test also
-# checks each flag exists on `engagement`, which is what makes the original
-# worry -- an assembly broken by a flag that is not there -- fail in CI
-# instead of on somebody's machine.
+# Collapsing those two questions into one list broke this twice. `web` was
+# left out while engagement had no --web flag, with a comment saying so --
+# correct at the time, and quietly wrong once the flag existed. Then
+# `webscan` and `web import` were built, engagement gained --webscan and
+# --web-import, and this map was not revisited: six of engagement's ten
+# findings sources were dropped. Both failures read identically from
+# outside. The evidence is written or found, it is never passed, and the
+# report neither contains those findings nor says the area went unassessed
+# -- which is the one thing this project will not do.
+#
+# So neither direction is described here any more, because a description is
+# what went stale both times. test_gui.py derives all three from the parser:
+#
+#   test_every_report_file_reaches_the_report
+#       every step that writes findings has a flag here
+#   test_every_report_source_flag_exists_on_engagement
+#       every flag here is one `engagement` actually accepts
+#   test_every_engagement_findings_flag_is_carried
+#       every findings source `engagement` accepts appears here -- the
+#       direction that was missing, and the reason a gap this size was
+#       invisible to every test in the suite
 REPORT_SOURCES = {
+    # Written by a step in this window.
     "deps": "--vuln",
     "code": "--code",
-    "mail": "--mail",
     "web": "--web",
+    "mail": "--mail",
+    # The README tells a command-line reader to write `scan deps --json
+    # vuln.json`, which is the same report this window calls deps.json.
+    # Both are passed when both exist: every findings flag is repeatable,
+    # so two names may share one. Not the `vulns` step, which is a product
+    # search and writes nothing at all.
+    "vuln": "--vuln",
+    # Never written by this window -- no step runs these -- and carried
+    # anyway when the operator leaves one in the folder. `webscan` wants two
+    # sets of live credentials and an `owns` map, and `web import` wants a
+    # report from an engagement that already happened; neither is something
+    # a window with a Browse button can ask for, which is why they are not
+    # steps here. That is a reason not to RUN them, never a reason to leave
+    # their findings out of the deliverable.
+    "ai": "--ai",
+    "webscan": "--webscan",
+    "webimport": "--web-import",
+    "probe": "--probe",
+    "history": "--history",
+    "ioc": "--ioc",
 }
+
+
+def artifact_path(reports_dir: str, name: str) -> Path | None:
+    """Where a findings file of this name would sit, if the folder is set.
+
+    Deliberately separate from `report_path`, which answers a different
+    question. This one gets asked about files this window may never have
+    written -- a webscan.json the operator produced from the command line --
+    so it must not consult REPORT_FILES, which lists only the steps the
+    window runs.
+
+    Routing both questions through REPORT_FILES is exactly how the assembly
+    came to skip six of engagement's ten findings sources: every carried
+    name that was not also a step resolved to None, so the file was found
+    on disk and then dropped without a word.
+    """
+    if not (reports_dir or "").strip():
+        return None
+    return Path(reports_dir.strip()).resolve() / f"{name}.json"
 
 
 def report_path(reports_dir: str, step_key: str) -> Path | None:
@@ -689,10 +742,14 @@ def report_path(reports_dir: str, step_key: str) -> Path | None:
     One folder and a predictable name per step, rather than a path box per
     scan. The question being answered is "where did the results go", and the
     honest answer to that is one place, said once.
+
+    Keeps its REPORT_FILES guard: a caller asking where the `cve` step will
+    write should hear that it writes nothing, not be handed a path to a file
+    that will never exist.
     """
-    if step_key not in REPORT_FILES or not (reports_dir or "").strip():
+    if step_key not in REPORT_FILES:
         return None
-    return Path(reports_dir.strip()).resolve() / f"{step_key}.json"
+    return artifact_path(reports_dir, step_key)
 
 
 def assembled_sources(reports_dir: str) -> list[str]:
@@ -701,10 +758,16 @@ def assembled_sources(reports_dir: str) -> list[str]:
     Only files on disk: naming a report that was never produced makes
     `engagement` fail on a missing file, which reads as the assembly being
     broken rather than as a scan not having been run yet.
+
+    Every name in REPORT_SOURCES, not only the ones a step here writes,
+    because the folder is a handover point and an operator who put a
+    findings file in it meant it to be read. Nothing is globbed: each name
+    is one this project documents, so an unrelated .json sitting in the
+    folder is still not fed to the report as findings.
     """
     argv: list[str] = []
-    for key, flag in REPORT_SOURCES.items():
-        found = report_path(reports_dir, key)
+    for name, flag in REPORT_SOURCES.items():
+        found = artifact_path(reports_dir, name)
         if found is not None and found.is_file():
             argv += [flag, str(found)]
     return argv
