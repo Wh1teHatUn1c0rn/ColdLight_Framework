@@ -638,8 +638,74 @@ def test_credentials_are_not_forwarded_across_an_origin_boundary(tmp_path):
     assert hops, "the redirect was not followed at all"
     for hop in hops:
         assert "cookie" not in hop["headers"]
-    assert any("not forwarded across the redirect" in r.detail
+    assert any("forwarded across the redirect" in r.detail
                for r in result.results)
+
+
+# A header the operator named themselves, which no allowlist of known secret
+# names contains. This is the case the test above could not catch: it used
+# Cookie, which the old prefix list did recognise, so the leak stayed
+# invisible while a test named after the property passed.
+#   chr(10) rather than an escape: this block is a TOML table and the
+#   quoting is already dense enough without one.
+CUSTOM_HEADER = FULL.replace(
+    f'"Cookie" = "{ALICE_COOKIE}"',
+    f'"Cookie" = "{ALICE_COOKIE}"' + chr(10)
+    + '"X-Tenant-Session" = "tenant-abc-123"',
+    1)
+
+
+def test_no_header_the_operator_added_crosses_an_origin_boundary(tmp_path):
+    """The leak an allowlist of known names cannot close.
+
+    X-Tenant-Session is a credential and matches none of the prefixes the
+    old code stripped, so it travelled to the new host. redacted_headers
+    states the principle for its own job -- a redaction list that has to be
+    complete to be safe is not safe -- and the credential boundary is where
+    it matters more, because the cost is the secret reaching somebody else
+    rather than appearing in a report.
+    """
+    other = "https://other.example.test/elsewhere"
+
+    def redirecting(method, query, cookie, url):
+        return FakeReply(302, "", {"Location": other}, url)
+
+    app = FakeApp(**{"/api/orders/1001": redirecting})
+    scope = scope_file(
+        tmp_path, CUSTOM_HEADER,
+        targets=f'["{HOST}", "https://other.example.test"]')
+    ws.run_scan(scope, opener=app, sleep=lambda s: None)
+
+    hops = [e for e in app.log if e["path"] == "/elsewhere"]
+    assert hops, "the redirect was not followed at all"
+    for hop in hops:
+        assert "x-tenant-session" not in hop["headers"], (
+            "a header the operator supplied was forwarded to another origin")
+        assert "cookie" not in hop["headers"]
+        # Only what fetch() adds for itself, plus whatever urllib needs.
+        assert set(hop["headers"]) <= {"user-agent", "accept", "host",
+                                       "connection", "content-type",
+                                       "content-length"}, hop["headers"]
+
+    # And the header did reach the host it was meant for, so this is not
+    # passing by forwarding nothing anywhere.
+    first = [e for e in app.log if e["path"] == "/api/orders/1001"]
+    assert any("tenant-abc-123" in (e["headers"].get("x-tenant-session") or "")
+               for e in first), "the header never reached the original host"
+
+
+def test_the_module_keeps_no_prefix_list_of_secret_header_names():
+    """The pattern, not just the instance.
+
+    The leak was an eight-prefix allowlist used to decide what not to
+    forward. It is gone, and so is the helper that read it: an unused
+    allowlist in a credential path is worse than dead code, because the
+    next person reaches for it believing it is load-bearing.
+    """
+    source = (Path(__file__).resolve().parent.parent
+              / "coldlight_webscan.py").read_text(encoding="utf-8")
+    assert "_SECRET_HEADERS" not in source
+    assert "is_secret_header" not in source
 
 
 def test_a_redirect_to_an_unauthorised_host_is_refused(tmp_path):

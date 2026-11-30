@@ -128,11 +128,6 @@ def unescaped_metachars(body: str, token: str) -> list[str]:
     return [char for index, char in enumerate(CANARY_METACHARS)
             if f"{token}{index}{char}" in body]
 
-# Headers whose values never appear in output, whatever the operator named
-# them. Matched case-insensitively against a prefix.
-_SECRET_HEADERS = ("authorization", "cookie", "x-api-key", "x-auth",
-                   "proxy-authorization", "set-cookie", "x-csrf", "x-xsrf")
-
 _HTMLISH = ("text/html", "application/xhtml", "image/svg")
 _SCRIPTISH = ("javascript", "ecmascript")
 
@@ -382,12 +377,6 @@ def redacted_headers(headers: dict) -> dict:
     return {name: REDACTED for name in headers}
 
 
-def is_secret_header(name: str) -> bool:
-    """Whether this header is one whose presence is itself worth noting."""
-    lowered = (name or "").lower()
-    return any(lowered.startswith(prefix) for prefix in _SECRET_HEADERS)
-
-
 # ---------------------------------------------------------------------------
 # Responses
 # ---------------------------------------------------------------------------
@@ -606,21 +595,31 @@ class _Session:
             location = reply.headers.get("Location") or ""
             if location:
                 nextur = urllib.parse.urljoin(url, location)
-                # Credentials do not travel to a new host. Even inside the
-                # scope, forwarding an Authorization or Cookie header across
-                # an origin boundary is something an assessment tool must not
-                # do on its own initiative.
+                # Nothing of the caller's crosses an origin boundary.
+                #
+                # This used to strip the header names it recognised and
+                # forward the rest, which left an operator's own
+                # X-Tenant-Session or X-Account-Key to travel to the new
+                # host. redacted_headers says why that cannot work, in its
+                # own docstring: a redaction list that has to be complete to
+                # be safe is not safe. It is truer here than there, because
+                # the cost is a secret reaching a third party rather than a
+                # value printed in a report.
+                #
+                # The hop is still made -- allows() has to pass the new URL
+                # first, so it is a host the scope file named -- and it is
+                # made anonymously. fetch() adds its own User-Agent and
+                # Accept, nothing else.
                 same_origin = (urllib.parse.urlsplit(nextur)[:2]
                                == urllib.parse.urlsplit(url)[:2])
-                forward = headers if same_origin else {
-                    k: v for k, v in (headers or {}).items()
-                    if not is_secret_header(k)}
+                forward = headers if same_origin else None
                 hop = self.fetch(nextur, method=method, headers=forward,
                                  follow=follow - 1)
                 if not same_origin and headers:
-                    hop.error = (hop.error + "; credentials were not "
-                                             "forwarded across the redirect "
-                                             "to another origin").lstrip("; ")
+                    hop.error = (hop.error + "; no headers this scan was "
+                                             "given were forwarded across "
+                                             "the redirect to another "
+                                             "origin").lstrip("; ")
                 return hop
         return reply
 

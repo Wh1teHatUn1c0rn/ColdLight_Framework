@@ -102,10 +102,17 @@ By construction, not by configuration:
   obvious in your own logs — anyone reading them should be able to tell at
   once what touched the system.
 
-Credentials are not forwarded across an origin boundary, even inside scope.
-Forwarding a Cookie to another host is a credential leak performed by the
-assessment tool, so the redirect is followed without them and the report
+**No header you supply crosses an origin boundary**, even inside scope.
+Forwarding one to another host is a credential leak performed by the
+assessment tool, so a redirect to a different origin is followed with
+nothing but this scanner's own `User-Agent` and `Accept`, and the report
 says that is what happened.
+
+Not "no credentials" — none of them. The code used to strip the header names
+it recognised and forward the rest, which this paragraph described as not
+forwarding credentials and which was true only of the names on the list. A
+header you named yourself, `X-Tenant-Session` say, is a credential too, and
+a list that has to be complete to be safe is not safe.
 
 ### What a clean run does not mean
 
