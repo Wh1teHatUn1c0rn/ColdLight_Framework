@@ -12,6 +12,10 @@ import pytest
 
 import coldlight_assurance as asr
 
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
 
 def artifacts(tmp_path, **files):
     out = tmp_path / "out"
@@ -1722,3 +1726,150 @@ def test_the_trend_serialises_for_a_pipeline():
     assert data["improved"] == [{"class": "source_code",
                                  "from": "PARTIAL", "to": "ASSESSED"}]
     assert data["points"][-1]["label"] == "now"
+
+
+# ---------------------------------------------------------------------------
+# Which filenames count as evidence
+#
+# The ledger decided this with ten glob calls, one per call site, agreeing
+# with nothing -- and it decides whether an area reads ASSESSED or NOT
+# ASSESSED. `deps*.json` did not match `vuln.json`, the name
+# docs/reporting.md tells a reader to write, so the documented workflow
+# produced a ledger stating nobody had examined dependencies after a
+# dependency scan returned a HIGH.
+#
+# A missing finding is bad. A confident false sentence about coverage, in
+# the document written to say what was not examined, is worse.
+# ---------------------------------------------------------------------------
+
+def test_a_dependency_report_counts_under_either_documented_name(tmp_path):
+    """The regression, by name.
+
+    `assess` writes deps.json; docs/reporting.md says `scan deps --json
+    vuln.json`. Identical content read ASSESSED under one name and NOT
+    ASSESSED under the other, and an operator has no way to know which of
+    this tool's own documents the ledger agreed with.
+    """
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+
+    under_deps = entry_for(
+        asr.build_ledger(artifacts(first, deps=deps_payload())),
+        "dependencies")
+    under_vuln = entry_for(
+        asr.build_ledger(artifacts(second, vuln=deps_payload())),
+        "dependencies")
+
+    assert under_deps.status == under_vuln.status, (
+        f"the same report reads {under_deps.status} as deps.json and "
+        f"{under_vuln.status} as vuln.json")
+    assert under_vuln.status == asr.STATUS_ASSESSED
+    assert under_vuln.findings == under_deps.findings
+    assert under_vuln.checked == under_deps.checked
+
+
+def test_every_name_the_console_carries_the_ledger_recognises():
+    """The cross-check that was missing.
+
+    The console decides which filenames it will carry into a report; the
+    ledger decides which filenames prove an area was examined. Nothing held
+    those two together, so the console could accept a name the ledger
+    treated as absent -- which is how a report full of findings could sit
+    beside a ledger saying nobody looked.
+
+    One direction only: the ledger reads artifacts the console never writes
+    (sbom, detection), and that is not a defect.
+    """
+    import fnmatch
+
+    import coldlight_gui as gui
+
+    patterns = [p for group in asr.ARTIFACT_NAMES.values() for p in group]
+    unrecognised = [
+        f"{name}.json" for name in gui.REPORT_SOURCES
+        if not any(fnmatch.fnmatch(f"{name}.json", p) for p in patterns)]
+
+    assert not unrecognised, (
+        f"the console will carry {unrecognised} into a report, and the "
+        f"ledger does not recognise them -- so the findings reach the "
+        f"deliverable while the ledger says the area was never examined. "
+        f"Add a pattern to ARTIFACT_NAMES for each.")
+
+
+def test_the_table_is_the_only_way_files_are_found():
+    """One place, or it drifts again.
+
+    The patterns were inline at ten call sites. If a new one appears, this
+    whole section stops being the single source of truth and the next
+    mismatch is invisible again.
+    """
+    source = (ROOT_DIR / "coldlight_assurance.py").read_text(encoding="utf-8")
+    globs = [line.strip() for line in source.splitlines()
+             if "directory.glob(" in line]
+    assert len(globs) == 1, (
+        f"expected every lookup to go through artifact_files(); found "
+        f"{len(globs)} glob call(s): {globs}")
+    assert "for pattern in ARTIFACT_NAMES" in source
+
+
+def test_two_patterns_naming_one_file_do_not_count_it_twice(tmp_path,
+                                                            monkeypatch):
+    """Overlapping patterns must not double-count.
+
+    Counting one report twice overstates coverage exactly as surely as
+    missing it understates it, and the patterns are hand-written, so the
+    overlap is a matter of time.
+    """
+    monkeypatch.setitem(asr.ARTIFACT_NAMES, "dependencies",
+                        ("deps*.json", "dep*.json", "*.json"))
+    out = artifacts(tmp_path, deps=deps_payload())
+
+    found = asr.artifact_files(out, "dependencies")
+
+    assert len(found) == 1, found
+    assert found[0].name == "deps.json"
+
+
+def test_an_unrelated_json_is_not_read_as_findings(tmp_path):
+    """The ledger runs in a directory that also holds its own output.
+
+    `vuln*.json` is a newly widened pattern and these files sit in the same
+    folder, so a pattern that reached one of them would turn the tool's own
+    report into evidence that somebody assessed something.
+    """
+    out = artifacts(tmp_path,
+                    report={"findings": [{"title": "x"}]},
+                    engagement={"findings": [{"title": "x"}]},
+                    assurance={"findings": [{"title": "x"}]},
+                    run={"stages": [{"name": "dependencies", "ok": True}]},
+                    ledger={"entries": []})
+
+    ledger = asr.build_ledger(out)
+
+    # EVERY class the table covers, derived rather than listed. The first
+    # version of this test named six of the ten by hand, and a probe that
+    # widened the `ioc` pattern to *.json went unnoticed -- it made that
+    # class read FAILED, which is a different false statement but just as
+    # wrong: nothing failed, because nothing ran.
+    for key in sorted(asr.ARTIFACT_NAMES):
+        entry = entry_for(ledger, key)
+        assert entry.status == asr.STATUS_NOT_ASSESSED, (
+            f"{key} reads {entry.status} in a directory holding no scan "
+            f"reports at all. A pattern has widened far enough to match "
+            f"this tool's own output.")
+
+
+def test_every_table_key_is_a_class_the_ledger_reports(tmp_path):
+    """One vocabulary.
+
+    The first version of this table used shorthand -- "code", "ai", "mail"
+    -- while the entries are keyed source_code, ai_ml, email_auth. Two
+    names for one thing inside one module is precisely how the mismatch
+    this change fixes came to be written.
+    """
+    reported = {e.key for e in asr.build_ledger(tmp_path).entries}
+    unknown = sorted(set(asr.ARTIFACT_NAMES) - reported)
+    assert not unknown, (
+        f"ARTIFACT_NAMES keys {unknown}, which the ledger does not report "
+        f"as classes. Use the class key the entries carry, not a shorthand.")

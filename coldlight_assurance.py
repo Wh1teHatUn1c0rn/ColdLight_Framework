@@ -692,6 +692,71 @@ def _coverage(paths) -> _Coverage:
     return cov
 
 
+# ---------------------------------------------------------------------------
+# Which files belong to which class
+#
+# These patterns were ten separate glob calls, one at each call site, held
+# against nothing -- and the ledger decides from them whether an area reads
+# ASSESSED or NOT ASSESSED. `deps*.json` did not match `vuln.json`, which is
+# the name docs/reporting.md tells a reader to write, so the documented
+# workflow produced a ledger claiming nobody had looked at dependencies
+# after a dependency scan had found a HIGH. A silent omission is bad; a
+# confident false statement about coverage is worse, and this file exists to
+# make exactly that impossible.
+#
+# Matched by NAME and not by the `tool` field, which is the better key and
+# cannot be used here yet:
+#   - `scan sbom` builds its report through coldlight_vulnintel, so
+#     sbom.json and deps.json both say "coldlight vulnintel" and no tool
+#     value separates those two classes;
+#   - mail, sbom and detect write no tool field at all.
+# The web family is the exception: three different tools write web*.json, so
+# there the field is the only thing that CAN separate them, and the block
+# below uses it. Normalising the other writers is worth doing and is not
+# this change.
+#
+# tests/test_assurance.py holds this table against the names the campaign
+# console will carry, so the two cannot drift apart again.
+# ---------------------------------------------------------------------------
+
+# Keyed by the ledger's own class keys -- the same strings the entries
+# carry -- so the module has one vocabulary rather than two. A test asserts
+# every key here is a class the ledger reports.
+ARTIFACT_NAMES: dict[str, tuple[str, ...]] = {
+    # `vuln*.json` is docs/reporting.md's name for the same `scan deps`
+    # report that `assess` writes as deps.json. Both match: an operator
+    # should not have to know which of this tool's own documents they
+    # followed for the ledger to admit the scan happened.
+    "dependencies": ("deps*.json", "vuln*.json"),
+    "sbom": ("sbom*.json",),
+    "source_code": ("code*.json",),
+    "secrets_history": ("history*.json",),
+    "ai_ml": ("ai*.json",),
+    "ai_runtime": ("probe*.json",),
+    "email_auth": ("mail*.json",),
+    "detection": ("detection*.json",),
+    "ioc": ("ioc*.json",),
+    # The web family. One name space, three tools, so this match is only
+    # the candidate set: the block below partitions it by the `tool` field
+    # across web_surface, web_app_probe and web_app. Keyed by web_surface
+    # because that is the class a file with no tool field falls back to.
+    "web_surface": ("web*.json",),
+}
+
+
+def artifact_files(directory: Path, key: str) -> list:
+    """Every file in `directory` that belongs to class `key`.
+
+    Sorted and de-duplicated: two patterns can name one file, and counting
+    a report twice would overstate coverage as surely as missing it
+    understates it.
+    """
+    found: set = set()
+    for pattern in ARTIFACT_NAMES[key]:
+        found.update(directory.glob(pattern))
+    return sorted(found)
+
+
 def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                  evidence: dict[str, dict] | None = None) -> Ledger:
     """Derive the ledger from an assessment output directory.
@@ -714,7 +779,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
     ledger = Ledger(generated=_now(), source=str(directory))
 
     # ---- language dependencies ------------------------------------------
-    deps_files = sorted(directory.glob("deps*.json"))
+    deps_files = artifact_files(directory, "dependencies")
     if deps_files:
         cov = _coverage(deps_files)
         ledger.entries.append(_entry(
@@ -734,7 +799,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                 reason="no dependency scan was run"))
 
     # ---- SBOM / OS packages ---------------------------------------------
-    sbom_files = sorted(directory.glob("sbom*.json"))
+    sbom_files = artifact_files(directory, "sbom")
     if sbom_files:
         cov = _coverage(sbom_files)
         ledger.entries.append(_entry(
@@ -754,7 +819,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                        "packages were not inventoried"))
 
     # ---- source code -----------------------------------------------------
-    code_files = sorted(directory.glob("code*.json"))
+    code_files = artifact_files(directory, "source_code")
     if code_files:
         findings = scanned = 0
         for path in code_files:
@@ -778,7 +843,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
 
 
     # ---- secrets in version history -------------------------------------
-    history_files = sorted(directory.glob("history*.json"))
+    history_files = artifact_files(directory, "secrets_history")
     if history_files:
         findings = commits = recoverable = 0
         assessed = False
@@ -824,7 +889,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                        "later deleted would not have been seen"))
 
     # ---- AI/ML systems ---------------------------------------------------
-    ai_files = sorted(directory.glob("ai*.json"))
+    ai_files = artifact_files(directory, "ai_ml")
     if ai_files:
         findings = scanned = unsafe = 0
         for path in ai_files:
@@ -854,7 +919,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
     # Static review cannot speak to how the model behaves, so this is its own
     # class. Its absence is the point: without a probe it reads NOT ASSESSED
     # rather than letting a clean static scan imply a robust model.
-    probe_files = sorted(directory.glob("probe*.json"))
+    probe_files = artifact_files(directory, "ai_runtime")
     if probe_files:
         findings = probes = conclusive = 0
         established = False
@@ -895,7 +960,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                        "is unknown rather than acceptable"))
 
     # ---- email authentication -------------------------------------------
-    mail_files = sorted(directory.glob("mail*.json"))
+    mail_files = artifact_files(directory, "email_auth")
     if mail_files:
         findings = 0
         inconclusive: list[str] = []
@@ -933,7 +998,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
     #
     # An artifact with no `tool` at all is treated as a posture audit,
     # which is what the only writer of this name used to be.
-    all_web = sorted(directory.glob("web*.json"))
+    all_web = artifact_files(directory, "web_surface")
     by_tool: dict[str, list] = {}
     for path in all_web:
         tool = str(_load(path).get("tool", "") or "coldlight web audit")
@@ -1061,7 +1126,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
     # "Every row that is not 'alerted' is a detection-engineering backlog
     # item. That list is the real deliverable."
     emitted = (directory / "sigma").is_dir()
-    outcome_files = sorted(directory.glob("detection*.json"))
+    outcome_files = artifact_files(directory, "detection")
     if outcome_files:
         import coldlight_detect as rd
 
@@ -1135,7 +1200,7 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
     # whose indicators have started expiring, or which has not been refreshed,
     # still produced a scan -- but it no longer covers what it claims to, and
     # ASSESSED would say it did.
-    ioc_files = sorted(directory.glob("ioc*.json"))
+    ioc_files = artifact_files(directory, "ioc")
     if ioc_files:
         findings = active = total = 0
         reasons: list[str] = []
