@@ -187,6 +187,125 @@ def cmd_web_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_webscan(args: argparse.Namespace) -> int:
+    """Benign, scope-gated probing of a web application's access control.
+
+    Refuses without an authorisation file, and re-checks every URL against
+    it immediately before each request.
+    """
+    import coldlight_scope as rs
+    import coldlight_webscan as ws
+
+    try:
+        scope = rs.load_scope(args.scope)
+    except rs.ScopeError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    try:
+        config = ws.scan_config(scope)
+    except ws.WebScanError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    token = ws.new_canary()
+    print(f"Authorization : {scope.authorization_reference}")
+    if scope.authorized_by:
+        print(f"Authorized by : {scope.authorized_by}")
+    print(f"Identities    : "
+          f"{', '.join(i.name for i in config.identities) or '(none)'}")
+    print(f"Login-only    : {len(config.authenticated_only)} endpoint(s)")
+    print(f"Reflection    : "
+          f"{sum(len(r.params) for r in config.reflect)} parameter(s)")
+    print(f"Session check : {'yes' if config.login else 'no'}")
+    print(f"Marker        : {token}")
+    print(f"Budget        : {config.max_requests} requests, "
+          f"{config.delay_ms} ms apart")
+    if args.dry_run:
+        print("Mode          : DRY RUN -- nothing will be sent")
+    print()
+    if args.dry_run or args.verbose:
+        print(ws.render_plan(config, token))
+        print()
+
+    try:
+        run = ws.run_scan(scope, config=config, dry_run=args.dry_run,
+                          token=token)
+    except rs.ScopeDenied as exc:
+        print(f"REFUSED: {exc.decision.reason}")
+        print(f"  target: {exc.decision.target}")
+        if exc.decision.rule:
+            print(f"  rule  : {exc.decision.rule}")
+        print()
+        print("Nothing was sent. Add the target to the scope file only if "
+              "it is genuinely authorised.")
+        return 2
+    except ws.WebScanError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    print(ws.text_report(run))
+
+    if args.json:
+        _write_json(args.json, ws.json_report(run, scope))
+
+    if args.dry_run:
+        return 0
+
+    if not run.established:
+        # Nothing reached the application, so this is an incomplete
+        # assessment and not a clean one -- the same exit code a failed
+        # stage in `assess` uses.
+        return 2
+
+    if args.fail_on:
+        if ws.meets_threshold(ws.findings(run), args.fail_on):
+            print()
+            print(f"FAIL: findings at or above {args.fail_on.upper()}.")
+            return 1
+    return 0
+
+
+def cmd_web_import(args: argparse.Namespace) -> int:
+    """Carry another scanner's web application findings into a report.
+
+    Reads a file. Sends nothing, reaches no network, and never reports the
+    work as ColdLight's.
+    """
+    import coldlight_webimport as wim
+
+    try:
+        scan = wim.load_findings(args.report)
+    except wim.WebImportError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    print(wim.text_report(scan, verbose=args.verbose))
+
+    if args.json:
+        _write_json(args.json, wim.json_report(scan))
+
+    if args.fail_on:
+        threshold = args.fail_on.upper()
+        ceiling = scan.ceiling
+        if wim.SEVERITY_ORDER.get(threshold, -1) > \
+                wim.SEVERITY_ORDER.get(ceiling, 4):
+            # Refuse rather than pass: a gate the tool's own scale cannot
+            # reach would report success on every run, which is worse than
+            # no gate at all.
+            print()
+            print(f"error: --fail-on {threshold} can never fire on "
+                  f"{scan.tool or scan.source_format} output, which grades "
+                  f"no higher than {ceiling}.")
+            print(f"  Use --fail-on {ceiling} or lower for this report.")
+            return 2
+        if wim.meets_threshold(scan.findings, args.fail_on):
+            print()
+            print(f"FAIL: imported findings at or above {threshold}.")
+            return 1
+    return 0
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     """Open the campaign console.
 
@@ -1658,6 +1777,8 @@ def cmd_engagement(args: argparse.Namespace) -> int:
             code_paths=args.code or (),
             mail_paths=args.mail or (),
             web_paths=args.web or (),
+            webscan_paths=args.webscan or (),
+            web_import_paths=args.web_import or (),
             ai_paths=args.ai or (),
             probe_paths=args.probe or (),
             history_paths=args.history or (),
@@ -2011,6 +2132,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip the NVD cross-reference (offline, or to avoid its rate "
              "limit)")
     p_web_audit.set_defaults(func=cmd_web_audit)
+
+    p_web_import = web_sub.add_parser(
+        "import",
+        help="carry another scanner's web app findings in "
+             "(ZAP / Nuclei / SARIF)")
+    p_web_import.add_argument(
+        "report",
+        help="an OWASP ZAP JSON report, Nuclei JSON/JSONL, or a SARIF file")
+    p_web_import.add_argument("--json", default=None, metavar="JSON",
+                              help="write the normalised report here")
+    p_web_import.add_argument("--fail-on", default=None, metavar="SEVERITY",
+                              help="exit 1 when an imported finding reaches "
+                                   "this severity")
+    p_web_import.add_argument("--verbose", "-v", action="store_true",
+                              help="show every finding, with detail")
+    p_web_import.set_defaults(func=cmd_web_import)
 
     p_new = sub.add_parser("new", help="scaffold a new campaign config")
     p_new.add_argument("name")
@@ -2440,6 +2577,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="a `mail audit` --json report (repeatable)")
     p_eng.add_argument("--ai", action="append", default=None, metavar="JSON",
                        help="a `scan ai` --json report (repeatable)")
+    p_eng.add_argument("--webscan", action="append", default=None,
+                       metavar="JSON",
+                       help="a `webscan` --json report (repeatable)")
+    p_eng.add_argument("--web-import", action="append", default=None,
+                       dest="web_import", metavar="JSON",
+                       help="a `web import` --json report (repeatable)")
     p_eng.add_argument("--probe", action="append", default=None,
                        metavar="JSON",
                        help="a `probe` --json report (repeatable)")
@@ -2507,6 +2650,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--json", default=None, metavar="JSON",
                          help="write the full report here")
     p_probe.set_defaults(func=cmd_probe)
+
+    p_webscan = sub.add_parser(
+        "webscan",
+        help="benign, scope-gated probe of a web app's access control "
+             "(needs --scope)")
+    p_webscan.add_argument("--scope", required=True, metavar="TOML",
+                           help="authorization/scope file; its [webscan] "
+                                "section names what is probed, and every "
+                                "URL must also be an allowed target")
+    p_webscan.add_argument("--dry-run", action="store_true",
+                           help="print the planned requests and send none")
+    p_webscan.add_argument("--fail-on", default=None, metavar="SEVERITY",
+                           help="exit 1 when a finding reaches this severity")
+    p_webscan.add_argument("--json", default=None, metavar="JSON",
+                           help="write the full report here")
+    p_webscan.add_argument("--verbose", "-v", action="store_true",
+                           help="print the request plan before running")
+    p_webscan.set_defaults(func=cmd_webscan)
 
     # --- the one-command assessment ---------------------------------------
 

@@ -24,6 +24,7 @@ the things it refuses.
 | [scanning.md](scanning.md) | `scan deps` / `sbom` / `code` / `history` / `ai` — findings, severity provenance, and baselines |
 | [indicators.md](indicators.md) | `scan ioc` and `ioc import`: five surfaces, expiry, corroboration, and STIX |
 | [web-and-mail.md](web-and-mail.md) | `web audit` for HTTP/TLS posture, `mail audit` for spoofability |
+| [web-app.md](web-app.md) | Web applications: scope-gated probing with `webscan`, and importing a ZAP / Nuclei / SARIF report |
 | [scope-and-probe.md](scope-and-probe.md) | The authorization gate, and the one command that touches a live system |
 | [awareness.md](awareness.md) | The USB / link / QR campaign: build, collect, safe-list, purge |
 

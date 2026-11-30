@@ -530,3 +530,119 @@ def test_serve_reads_the_token_from_a_file(capsys, monkeypatch, tmp_path):
     # Nothing silently reuses the ingest token for reads.
     assert seen["admin"] is None
 
+
+
+# ---------------------------------------------------------------------------
+# What the README claims about itself
+#
+# Added while the command count was being updated. The prose was right at
+# the time -- but deriving the number by eye off `--help` output was not: a
+# `choices=` positional reads exactly like a subcommand group there, which
+# inflated the count by two before this test settled it against the parser
+# objects themselves. The same README has stated its own test count twice,
+# differently, and been wrong both times. A number nothing checks is a
+# number that rots, so these derive the truth from the parser and the
+# filesystem and hold the prose against it.
+# ---------------------------------------------------------------------------
+
+def _readme():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "README.md"
+    if not path.is_file():
+        pytest.skip("no README.md: not running from a checkout")
+    return path, path.read_text(encoding="utf-8")
+
+
+def _command_tree():
+    """(top-level names, {parent: [subcommand names]}) from the real parser."""
+    import argparse
+
+    parser = coldlight.build_parser()
+    top: list[str] = []
+    children: dict[str, list[str]] = {}
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        for name, sub in action.choices.items():
+            top.append(name)
+            kids = [
+                child
+                for inner in sub._actions
+                if isinstance(inner, argparse._SubParsersAction)
+                for child in inner.choices
+            ]
+            if kids:
+                children[name] = kids
+    return top, children
+
+
+def test_the_readme_command_count_matches_the_parser():
+    """Both numbers in the prose, derived rather than trusted."""
+    import re
+
+    _path, text = _readme()
+    top, children = _command_tree()
+    # A parent command is not itself invokable, so it counts as its
+    # subcommands rather than as one plus them -- which is how the prose has
+    # always read it.
+    total = sum(len(kids) for kids in children.values()) + \
+        len([name for name in top if name not in children])
+
+    match = re.search(r"(\d+) top-level commands, (\d+) including "
+                      r"subcommands", text)
+    assert match, "the README no longer states its command counts"
+    claimed_top, claimed_total = int(match.group(1)), int(match.group(2))
+    assert claimed_top == len(top), (
+        f"README claims {claimed_top} top-level commands; the parser has "
+        f"{len(top)}: {sorted(top)}")
+    assert claimed_total == total, (
+        f"README claims {claimed_total} commands including subcommands; "
+        f"the parser has {total}")
+
+
+def test_every_command_the_parser_has_appears_in_the_readme():
+    """A command nobody documented is a command nobody finds."""
+    _path, text = _readme()
+    top, children = _command_tree()
+    missing = []
+    for name in sorted(top):
+        if name in children:
+            # Documented either as `parent sub` or as a `parent` row.
+            if any(f"`{name} {kid}`" in text for kid in children[name]):
+                continue
+            if f"`{name}`" in text:
+                continue
+            missing.append(name)
+        elif f"`{name}`" not in text:
+            missing.append(name)
+    assert not missing, f"not mentioned in README.md: {missing}"
+
+
+def test_every_doc_the_readme_links_to_exists():
+    """A broken docs link in the landing page is the first thing a reader
+    hits, and the one thing nothing else would catch."""
+    import re
+
+    path, text = _readme()
+    root = path.parent
+    broken = [target for target in re.findall(r"\]\((docs/[^)#]+)\)", text)
+              if not (root / target).is_file()]
+    assert not broken, f"README links to missing files: {sorted(set(broken))}"
+
+
+def test_every_doc_links_to_a_file_that_exists():
+    """The same, inside docs/ -- the new page cross-references three others."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "docs"
+    if not root.is_dir():
+        pytest.skip("no docs/: not running from a checkout")
+    broken = []
+    for page in sorted(root.glob("*.md")):
+        body = page.read_text(encoding="utf-8")
+        for target in re.findall(r"\]\(([^)#:]+\.md)[^)]*\)", body):
+            if not (page.parent / target).is_file():
+                broken.append(f"{page.name} -> {target}")
+    assert not broken, f"broken docs links: {broken}"

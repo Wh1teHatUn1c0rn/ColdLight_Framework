@@ -195,3 +195,30 @@ reason every other figure here carries its denominator.
 
 `PARTIAL` and `FAILED` are what most tools quietly fold into "clean".
 
+## Web applications: two classes, on purpose
+
+The ledger carries two rows for web application work, and the distinction is
+the point.
+
+| Class | Tier | Filled by |
+|---|---|---|
+| `web_app_probe` — Web app behaviour (probed) | covered | `coldlight webscan` |
+| `web_app` — Web application logic and authorisation | **external** | an evidence file, or an imported scanner report |
+
+`web_app` stays external whatever you run. Four automated checks are coverage
+of a *part* of application security, not of application logic — so a clean
+`web_app_probe` row sitting beside a NOT ASSESSED `web_app` row is the ledger
+working, not a gap in it. The precedent is `ai_ml` (static review) beside
+`ai_runtime` (probed behaviour), which splits for the same reason.
+
+An imported report (`coldlight web import`) moves `web_app` to ELSEWHERE,
+with `status = partial` always — never `assessed`, because an automated scan
+does not cover authorisation decisions however many findings it produced. The
+row differs from a hand-written evidence row in one way: ColdLight parsed
+that file, so it does not claim to have taken anybody's word for it. It still
+says what remains true — that it did not run the scan and cannot confirm what
+the scan covered.
+
+Where both exist, your evidence file wins. A hand-written row may describe a
+full human assessment, and a scan importer must not be able to replace it
+with something narrower.

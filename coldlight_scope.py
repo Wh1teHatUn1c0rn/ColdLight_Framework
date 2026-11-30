@@ -117,6 +117,49 @@ excluded = [
 # [probe.headers]
 # "Content-Type" = "application/json"
 # # "Authorization" = "Bearer ..."
+
+# --- optional: what `coldlight webscan` probes in a web application ----------
+#
+# Every URL below must ALSO be allowed by [scope].targets above; each request
+# is checked against that list immediately before it is sent. Header values
+# are never printed in any output.
+#
+# [webscan]
+# # Endpoints that are supposed to require a login. A 2xx with no
+# # credentials is a finding.
+# authenticated_only = [
+#   "https://staging.corp.example.com/api/orders/1001",
+# ]
+# delay_ms     = 250    # pause between requests
+# max_requests = 400    # ceiling on the whole run
+#
+# # Two or more identities, and what each is supposed to own. `owns` is what
+# # makes the comparison mean something: without it, two users reading the
+# # same page is not a finding.
+# [[webscan.identity]]
+# name = "alice"
+# owns = ["https://staging.corp.example.com/api/orders/1001"]
+# [webscan.identity.headers]
+# "Cookie" = "session=..."
+#
+# [[webscan.identity]]
+# name = "bob"
+# owns = ["https://staging.corp.example.com/api/orders/2002"]
+# [webscan.identity.headers]
+# "Cookie" = "session=..."
+#
+# # Parameters to echo an inert marker through. Nothing executable is sent;
+# # the check is which metacharacters come back unescaped.
+# [[webscan.reflect]]
+# url    = "https://staging.corp.example.com/search"
+# params = ["q", "sort"]
+#
+# # Does the session identifier change on login? One request pair.
+# [webscan.login]
+# url    = "https://staging.corp.example.com/login"
+# method = "POST"
+# body   = "user=testaccount&pass=..."   # redacted in all output
+# cookie = "session"                      # the cookie to compare
 '''
 
 
@@ -303,6 +346,11 @@ class Scope:
     excluded: list[ScopeRule] = field(default_factory=list)
     source: str = ""
     probe: dict = field(default_factory=dict)
+    # The [webscan] section, read by coldlight_webscan. Carried here rather
+    # than parsed here for the same reason [probe] is: this module decides
+    # what may be touched, and the modules that do the touching decide what
+    # their own configuration means.
+    webscan: dict = field(default_factory=dict)
     decisions: list[Decision] = field(default_factory=list)
 
     # -- window ----------------------------------------------------------
@@ -525,6 +573,10 @@ def load_scope(path: str | Path) -> Scope:
     if not isinstance(probe, dict):
         raise ScopeError("[probe] must be a table")
 
+    webscan = data.get("webscan") or {}
+    if not isinstance(webscan, dict):
+        raise ScopeError("[webscan] must be a table")
+
     return Scope(
         authorization_reference=reference,
         authorized_by=str(section.get("authorized_by", "") or ""),
@@ -534,6 +586,7 @@ def load_scope(path: str | Path) -> Scope:
         excluded=excluded,
         source=str(file_path),
         probe=dict(probe),
+        webscan=dict(webscan),
     )
 
 

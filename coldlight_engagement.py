@@ -77,6 +77,7 @@ SEVERITY_SOURCE_LABELS = {
     # Someone else's grade, carried through with their name on it. Worded to
     # make clear the authority is not ours and not a measurement.
     "indicator-pack": "indicator pack's own tier (third party)",
+    "external-scanner": "external scanner's own rating (third party)",
     "unscored": "no severity published",
     SEV_SRC_MIXED: "mixed sources",
     "": "unrecorded",
@@ -90,7 +91,10 @@ MEASURED_SOURCES = frozenset({"nvd-cvss", "osv-database"})
 # measured, and it is not ColdLight's judgement either. Without this the report
 # would count a pack author's T1 among the severities it claims to have
 # assessed itself, which is a claim of authorship over someone else's call.
-THIRD_PARTY_SOURCES = frozenset({"indicator-pack"})
+# An imported scanner's rating is the same case for the same reason: ZAP's
+# "High" is ZAP's opinion, and leaving it out of this set would file it under
+# ColdLight's own assessment in every provenance table in the report.
+THIRD_PARTY_SOURCES = frozenset({"indicator-pack", "external-scanner"})
 
 
 def severity_source_label(source: str) -> str:
@@ -150,6 +154,14 @@ CATEGORY_DEPENDENCY = "Third-party dependencies"
 CATEGORY_CODE = "Source code"
 CATEGORY_EMAIL = "Email authentication"
 CATEGORY_WEB = "Web surface"
+# Imported from another tool. Named separately from CATEGORY_WEB so a reader
+# scanning the report's section headings can see at once which web findings
+# ColdLight produced and which it carried.
+CATEGORY_WEB_IMPORTED = "Web application (external scanner)"
+# ColdLight's own live probing of an application. "(observed)" rather than
+# "(assessed)", matching CATEGORY_AI_RUNTIME: these findings were produced by
+# watching how the application answered, not by reviewing it.
+CATEGORY_WEB_APP = "Web application behaviour (observed)"
 CATEGORY_AWARENESS = "Security awareness"
 CATEGORY_AI = "AI/ML systems"
 CATEGORY_AI_RUNTIME = "AI runtime behaviour (observed)"
@@ -1102,6 +1114,97 @@ def load_web_findings(path: str | Path) -> tuple[list[Finding], list[str]]:
     return out, notes
 
 
+def load_webscan_findings(path: str | Path
+                          ) -> tuple[list[Finding], list[str]]:
+    """Findings from a `webscan` JSON report.
+
+    The notes matter more here than the findings do. This probe decides
+    four things and leaves anything it cannot interpret INCONCLUSIVE -- and
+    an inconclusive authorisation differential is the normal case, not an
+    edge one. Those results are not findings and must not be counted as
+    such, but they are not passes either, so they arrive in the report's
+    limitations where somebody reads them.
+    """
+    data = _load_json(path)
+    out: list[Finding] = []
+
+    for entry in data.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        check = str(entry.get("check", "") or "webscan")
+        out.append(Finding(
+            title=str(entry.get("title", "") or check),
+            severity=normalise_severity(str(entry.get("severity", ""))),
+            severity_source=str(entry.get("severity_source", "")
+                                or "coldlight-judgement"),
+            category=CATEGORY_WEB_APP,
+            description=str(entry.get("detail", "") or ""),
+            remediation=str(entry.get("remediation", "") or ""),
+            identifiers=[check],
+            evidence=([str(entry.get("url", ""))]
+                      if entry.get("url") else [])
+                     + [e for e in (entry.get("evidence") or [])
+                        if isinstance(e, str)],
+        ))
+
+    notes = [str(n) for n in (data.get("notes") or []) if str(n).strip()]
+    return out, notes
+
+
+def load_webimport_findings(path: str | Path
+                            ) -> tuple[list[Finding], list[str]]:
+    """Findings from a `web import` JSON report -- another tool's work.
+
+    Separate from load_web_findings on purpose. That loader attaches a note
+    saying the site was "read, not probed", which is true of a posture audit
+    and false of a DAST scan; reusing it would put a wrong limitation on
+    somebody else's findings. The notes here come from the import itself,
+    which knows what it could and could not tell.
+
+    Severity keeps the external-scanner attribution rather than being
+    re-graded. A reader who distrusts the tool can then discount its rows
+    without having to discount the whole report.
+    """
+    data = _load_json(path)
+    out: list[Finding] = []
+
+    for entry in data.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        tool = str(entry.get("tool", "") or "an external scanner")
+        identifiers = [i for i in (str(entry.get("cwe", "") or ""),
+                                   str(entry.get("rule_id", "") or "")) if i]
+        detail = str(entry.get("detail", "") or "")
+        raw = str(entry.get("raw_severity", "") or "")
+        # The tool's own word for the severity goes in the description, not
+        # just in a field: the report is read as prose, and "High" meaning
+        # ZAP's High rather than a CVSS High is the kind of thing that has to
+        # survive being copied into a slide.
+        graded = f"{tool} graded this {raw or entry.get('severity', '')}."
+        if entry.get("confidence"):
+            graded += f" Its confidence: {entry['confidence']}."
+        description = f"{detail}\n\n{graded}".strip() if detail else graded
+
+        out.append(Finding(
+            title=str(entry.get("title", "") or "(untitled)"),
+            severity=normalise_severity(str(entry.get("severity", ""))),
+            severity_source=str(entry.get("severity_source", "")
+                                or "external-scanner"),
+            category=CATEGORY_WEB_IMPORTED,
+            description=description,
+            remediation=str(entry.get("remediation", "") or ""),
+            identifiers=identifiers,
+            references=[r for r in (entry.get("references") or [])
+                        if isinstance(r, str)],
+            evidence=[i for i in (entry.get("instances") or [])
+                      if isinstance(i, str)],
+            count=int(entry.get("count", 1) or 1),
+        ))
+
+    notes = [str(n) for n in (data.get("notes") or []) if str(n).strip()]
+    return out, notes
+
+
 def load_mail_findings(path: str | Path) -> tuple[list[Finding], MailSummary,
                                                   list[str]]:
     """Findings and a summary from a `mail audit` JSON report."""
@@ -1374,7 +1477,7 @@ def group_dependency_findings(findings: list[Finding]) -> list[Finding]:
 def build_report(*, engagement: Engagement,
                  vuln_paths=(), code_paths=(), mail_paths=(), web_paths=(),
                  ai_paths=(), probe_paths=(), history_paths=(),
-                 ioc_paths=(),
+                 ioc_paths=(), web_import_paths=(), webscan_paths=(),
                  hits_db: str | None = None, vex_path: str | None = None,
                  group: bool = True, extra_limitations=(),
                  assurance: dict | None = None) -> Report:
@@ -1431,6 +1534,18 @@ def build_report(*, engagement: Engagement,
         collected.extend(findings)
         report.not_assessed.extend(notes)
         report.sources.append(f"Web surface audit: {path}")
+
+    for path in webscan_paths or ():
+        findings, notes = load_webscan_findings(path)
+        collected.extend(findings)
+        report.not_assessed.extend(notes)
+        report.sources.append(f"Web application probe: {path}")
+
+    for path in web_import_paths or ():
+        findings, notes = load_webimport_findings(path)
+        collected.extend(findings)
+        report.not_assessed.extend(notes)
+        report.sources.append(f"Imported web application findings: {path}")
 
     for path in mail_paths or ():
         findings, summary, notes = load_mail_findings(path)

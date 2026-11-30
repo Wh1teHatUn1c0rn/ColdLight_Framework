@@ -116,6 +116,21 @@ CLASSES: tuple[CheckClass, ...] = (
                     "application behind it is sound. Application logic and "
                     "authorisation are a separate class, and an external "
                     "one."),
+    CheckClass("web_app_probe", "Web app behaviour (probed)", TIER_COVERED,
+               "checks",
+               note="Four behaviours, probed live against URLs named in an "
+                    "authorisation file: whether endpoints declared "
+                    "login-only answer anonymously, whether one identity "
+                    "can read another's object, whether a parameter is "
+                    "reflected without output encoding, and whether the "
+                    "session identifier rotates on login. It does not read "
+                    "the application or follow its workflows, so it cannot "
+                    "find a business-logic flaw, a broken multi-step "
+                    "process, or an authorisation rule that is wrong rather "
+                    "than missing. A clean row means these four checks did "
+                    "not fire on those URLs -- which is why application "
+                    "logic and authorisation remain an external class "
+                    "below, not this one."),
     CheckClass("awareness", "Human susceptibility", TIER_COVERED,
                "recorded actions",
                note="Counts observed behaviour. There is no denominator: the "
@@ -339,8 +354,57 @@ def load_evidence(path: str | Path, *, today=None) -> dict[str, dict]:
             "findings": findings,
             "note": str(entry.get("note", "") or "").strip(),
             "source": str(file_path),
+            # Hand-written: an assertion ColdLight cannot check. An
+            # attribution built from a report this tool parsed sets this
+            # True, and evidence_reason says a different thing for it.
+            "imported": False,
         }
     return out
+
+
+def evidence_from_import(data: dict, *, source: str = "") -> dict:
+    """An attribution built from a `web import` report this tool parsed.
+
+    Distinct from the hand-written path in exactly one way that matters:
+    ColdLight has read this file, so the row must not carry the "on the
+    operator's word" caveat. Everything else is unchanged -- the work was
+    still somebody else's, the row is still ELSEWHERE, and the status is
+    still at best partial.
+    """
+    import datetime
+
+    attribution = dict(data.get("attribution") or {})
+    if not attribution:
+        raise EvidenceError(
+            f"{source or 'the import'} carries no attribution block, so "
+            f"there is nobody to credit the findings to.")
+
+    raw_date = str(attribution.get("date", "") or "").strip()
+    age, stale = 0, False
+    if raw_date:
+        try:
+            when = datetime.date.fromisoformat(raw_date)
+            age = (datetime.date.today() - when).days
+            stale = age > EVIDENCE_STALE_DAYS
+        except ValueError:
+            raw_date = ""
+    return {
+        "assessor": str(attribution.get("assessor", "") or
+                        "an external scanner").strip(),
+        "reference": str(attribution.get("reference", "") or
+                         Path(source).name or "imported report").strip(),
+        # An import whose report stated no run date says so rather than
+        # borrowing today's: a row dated today for a scan of unknown age
+        # would be the wrong way round.
+        "date": raw_date or "(not stated in the report)",
+        "age_days": age,
+        "stale": stale,
+        "partial": str(attribution.get("status", "partial")) != "assessed",
+        "findings": int(attribution.get("findings", 0) or 0),
+        "note": str(attribution.get("note", "") or "").strip(),
+        "source": source,
+        "imported": True,
+    }
 
 
 def evidence_reason(attribution: dict) -> str:
@@ -363,9 +427,17 @@ def evidence_reason(attribution: dict) -> str:
         # caveat below always begins a sentence.
         note = attribution["note"].rstrip(".")
         line += f". {note}"
-    line += (". Recorded from the evidence file on the operator's word: "
-             "ColdLight has not seen this report and cannot confirm what it "
-             "covered.")
+    if attribution.get("imported"):
+        # ColdLight parsed this file, so the operator's-word caveat would be
+        # false. What it still cannot know is what the scan was pointed at.
+        line += (". Read from the tool's own report by ColdLight, which did "
+                 "not run the scan and cannot confirm what it covered: the "
+                 "target, the authentication state and the skipped checks "
+                 "are whatever that tool was configured with.")
+    else:
+        line += (". Recorded from the evidence file on the operator's word: "
+                 "ColdLight has not seen this report and cannot confirm "
+                 "what it covered.")
     return line
 
 
@@ -440,8 +512,27 @@ class Ledger:
 
     @property
     def elsewhere(self) -> list[LedgerEntry]:
-        """Classes somebody else assessed, recorded on the operator's word."""
+        """Classes somebody else assessed. Two kinds -- see `asserted`."""
         return [e for e in self.entries if e.status == STATUS_ELSEWHERE]
+
+    @property
+    def asserted(self) -> list[LedgerEntry]:
+        """ELSEWHERE rows ColdLight took somebody's word for.
+
+        Split out from `imported` because the summary sentence has to be
+        true of the rows it counts. A hand-written evidence row is an
+        assertion this tool cannot check; an imported scanner report is a
+        file it parsed. Calling both "on the operator's word" was false
+        about the second as soon as importing existed.
+        """
+        return [e for e in self.elsewhere
+                if not (e.evidence or {}).get("imported")]
+
+    @property
+    def imported(self) -> list[LedgerEntry]:
+        """ELSEWHERE rows built from a report ColdLight read itself."""
+        return [e for e in self.elsewhere
+                if (e.evidence or {}).get("imported")]
 
     @property
     def unexamined(self) -> list[LedgerEntry]:
@@ -833,7 +924,25 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                 reason="no domain was audited"))
 
     # ---- web surface posture --------------------------------------------
-    web_files = sorted(directory.glob("web*.json"))
+    #
+    # Three different tools write a web*.json here -- `web audit`,
+    # `webscan` and `web import` -- and they are told apart by the `tool`
+    # field each one already records. Globbing alone used to be enough and
+    # is not any more: a webscan artifact would have had its findings
+    # counted into this row and its URL reported as an audited site.
+    #
+    # An artifact with no `tool` at all is treated as a posture audit,
+    # which is what the only writer of this name used to be.
+    all_web = sorted(directory.glob("web*.json"))
+    by_tool: dict[str, list] = {}
+    for path in all_web:
+        tool = str(_load(path).get("tool", "") or "coldlight web audit")
+        by_tool.setdefault(tool, []).append(path)
+
+    web_files = by_tool.get("coldlight web audit", [])
+    webscan_files = by_tool.get("coldlight webscan", [])
+    webimport_files = by_tool.get("coldlight web import", [])
+
     if web_files:
         findings = 0
         undetermined: list[str] = []
@@ -870,6 +979,52 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
             ledger.entries.append(_entry(
                 "web_surface", STATUS_NOT_ASSESSED,
                 reason="no URL was audited"))
+
+    # ---- web application behaviour, probed -------------------------------
+    #
+    # PARTIAL whenever anything was inconclusive, and inconclusive is the
+    # normal outcome of a differential nobody can interpret from outside.
+    # A run that reached nothing at all is NOT ASSESSED, never clean.
+    if webscan_files:
+        findings = 0
+        checks = 0
+        undetermined: list[str] = []
+        established = False
+        for path in webscan_files:
+            data = _load(path)
+            findings += len(data.get("findings") or [])
+            entries = data.get("checks") or []
+            checks += len(entries)
+            established = established or bool(data.get("established"))
+            for item in entries:
+                if isinstance(item, dict) \
+                        and item.get("outcome") == "INCONCLUSIVE":
+                    undetermined.append(
+                        f"{item.get('title', 'a check')} "
+                        f"({item.get('url', '?')})")
+            for item in data.get("not_run") or []:
+                undetermined.append(str(item))
+        if not established:
+            ledger.entries.append(_entry(
+                "web_app_probe", STATUS_NOT_ASSESSED,
+                reason="a probe report is present but no check reached the "
+                       "application, so nothing was established"))
+        else:
+            shown = undetermined[:4]
+            more = (f"; and {len(undetermined) - 4} more"
+                    if len(undetermined) > 4 else "")
+            ledger.entries.append(_entry(
+                "web_app_probe",
+                STATUS_PARTIAL if undetermined else STATUS_ASSESSED,
+                findings=findings, checked=checks, total=checks,
+                reason=(f"could not be decided: {'; '.join(shown)}{more}"
+                        if undetermined else "")))
+    else:
+        ledger.entries.append(_entry(
+            "web_app_probe", STATUS_NOT_ASSESSED,
+            reason="no authorised web application probe was run; it needs a "
+                   "scope file naming the targets (`coldlight webscan "
+                   "--scope`)"))
 
     # ---- awareness -------------------------------------------------------
     awareness_status = _stage_status(manifest, STAGE_NAMES["awareness"])
@@ -1031,7 +1186,25 @@ def build_ledger(out_dir: str | Path, manifest: dict | None = None,
                        "known tool were not looked for"))
 
     # ---- classes this tool cannot assess at all --------------------------
-    evidence = evidence or {}
+    evidence = dict(evidence or {})
+
+    # An imported scanner report is evidence for the class it covers. The
+    # operator's own evidence file wins where both exist: a hand-written row
+    # may describe a full assessment, and a scan importer should not be able
+    # to overwrite it with something narrower.
+    for path in webimport_files:
+        data = _load(path)
+        key = str(data.get("ledger_class", "") or "web_app")
+        if key not in CLASS_BY_KEY or key in evidence:
+            continue
+        try:
+            evidence[key] = evidence_from_import(data, source=str(path))
+        except EvidenceError:
+            # An import with no attribution cannot move a row. It is not
+            # fatal -- the findings still reach the report -- but the class
+            # stays as it was rather than being credited to nobody.
+            continue
+
     for spec in CLASSES:
         if spec.tier != TIER_EXTERNAL:
             continue
@@ -1565,8 +1738,14 @@ def text_ledger(ledger: Ledger,
                 f"{len(ledger.external)} further class(es) are outside it "
                 f"entirely")
     if recorded:
+        kinds = []
+        if ledger.asserted:
+            kinds.append(f"{len(ledger.asserted)} on the operator's word")
+        if ledger.imported:
+            kinds.append(f"{len(ledger.imported)} read from another tool's "
+                         f"own report")
         headline += (f", {len(recorded)} of which were assessed elsewhere "
-                     f"and recorded here on the operator's word")
+                     f"({'; '.join(kinds)})")
     out.append(headline + ".")
     if total:
         # Deliberately NOT presented as an overall coverage percentage. The
@@ -1671,8 +1850,14 @@ def markdown_ledger(ledger: Ledger,
                 f"{len(ledger.external)} further class(es) are outside it "
                 f"entirely")
     if recorded:
+        kinds = []
+        if ledger.asserted:
+            kinds.append(f"{len(ledger.asserted)} on the operator's word")
+        if ledger.imported:
+            kinds.append(f"{len(ledger.imported)} read from another tool's "
+                         f"own report")
         headline += (f", {len(recorded)} of which were assessed elsewhere "
-                     f"and recorded on the operator's word")
+                     f"({'; '.join(kinds)})")
     out.append(headline + ".")
     if ledger.elsewhere_findings:
         out.append("")

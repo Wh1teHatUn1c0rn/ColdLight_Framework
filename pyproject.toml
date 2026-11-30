@@ -99,6 +99,8 @@ py-modules = [
     "coldlight_vex",
     "coldlight_vulnintel",
     "coldlight_web",
+    "coldlight_webimport",
+    "coldlight_webscan",
 ]
 
 [tool.pytest.ini_options]

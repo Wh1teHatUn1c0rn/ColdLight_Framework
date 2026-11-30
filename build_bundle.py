@@ -78,6 +78,8 @@ MODULES = [
     "coldlight_vex",
     "coldlight_vulnintel",
     "coldlight_web",
+    "coldlight_webimport",
+    "coldlight_webscan",
 ]
 
 # Non-module files the CLI needs on disk for `new` and `build`.

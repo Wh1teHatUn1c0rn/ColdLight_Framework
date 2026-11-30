@@ -86,10 +86,17 @@ SEV_SRC_JUDGEMENT = "coldlight-judgement"   # our assessment (email, awareness)
 # finding. A reader who distrusts that author has to be able to see which
 # severities came from them.
 SEV_SRC_PACK = "indicator-pack"
+# Another scanner's own rating, carried in by coldlight_webimport. Distinct
+# from SEV_SRC_PACK only in who graded it, and absent from MEASURED_SOURCES
+# for the same reason: a DAST tool's "High" is that tool's opinion, not a
+# CVSS score, and the reader has to be able to tell which severities in a
+# report came from a tool nobody here can question.
+SEV_SRC_SCANNER = "external-scanner"
 SEV_SRC_UNSCORED = "unscored"     # no authority supplied a severity
 
 SEVERITY_SOURCES = (SEV_SRC_NVD, SEV_SRC_OSV, SEV_SRC_KEV, SEV_SRC_RULE,
-                    SEV_SRC_JUDGEMENT, SEV_SRC_PACK, SEV_SRC_UNSCORED)
+                    SEV_SRC_JUDGEMENT, SEV_SRC_PACK, SEV_SRC_SCANNER,
+                    SEV_SRC_UNSCORED)
 
 # Which sources are an external measurement rather than a ColdLight opinion.
 # SEV_SRC_PACK is deliberately absent: a pack's tier is someone else's
@@ -105,6 +112,7 @@ SEVERITY_SOURCE_LABELS = {
     SEV_SRC_RULE: "ColdLight rule table",
     SEV_SRC_JUDGEMENT: "ColdLight assessment",
     SEV_SRC_PACK: "indicator pack's own tier",
+    SEV_SRC_SCANNER: "external scanner's own rating",
     SEV_SRC_UNSCORED: "no severity published",
 }
 

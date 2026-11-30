@@ -144,3 +144,20 @@ is the well-known MTA-STS policy file over HTTPS, which `--no-fetch` disables.
 Nothing is sent, probed or exploited — this is the same data any receiving mail
 server consults.
 
+## This is not an application test
+
+`web audit` observes; it does not probe. No parameter, form, path or port is
+touched, so it reports whether a control is present and never that the
+application behind it is sound.
+
+Two other commands do reach into an application, and both are documented in
+[web-app.md](web-app.md):
+
+- `coldlight webscan` — ColdLight's own probing of authorisation, anonymous
+  access, reflection and session rotation, gated on a scope file exactly as
+  `probe` is.
+- `coldlight web import` — somebody else's ZAP, Nuclei or SARIF report,
+  carried into the deliverable with their name on every finding.
+
+Web application logic and authorisation remain an **external** assurance
+class whichever of these you run. See [assurance.md](assurance.md).

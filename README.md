@@ -133,7 +133,7 @@ See [docs/building.md](docs/building.md).
 
 ## Command reference
 
-25 top-level commands, 40 including subcommands. `--help` works at every level.
+26 top-level commands, 42 including subcommands. `--help` works at every level.
 
 | Command | What it does |
 |---|---|
@@ -152,11 +152,13 @@ See [docs/building.md](docs/building.md).
 | `ioc lint` | Check a pack loads and what it would cover, before an engagement rather than during one |
 | `ioc import` | Turn a published STIX 2.1 bundle into a pack this scanner can evaluate |
 | `web audit` | Response headers, cookie flags, TLS versions, the certificate, redirects, security.txt, subdomains in Certificate Transparency |
+| `web import` | Carry a ZAP / Nuclei / SARIF web app report into the deliverable, with that tool's name on every finding |
 | `mail audit` | SPF / DKIM / DMARC / MTA-STS / TLS-RPT / DNSSEC over DNS-over-HTTPS |
 | `detect map` · `rules` · `navigator` · `checklist` · `predict` · `validate` · `outcomes` | Purple team: ATT&CK mapping, Sigma rules, and whether anyone actually noticed |
 | `vex init` / `validate` / `emit` | State which findings apply, as OpenVEX / CycloneDX / CSAF |
 | `scope` | The authorization gate: declared targets, bounded wildcards, expiry. Deny by default |
 | `probe` | Benign prompt-injection susceptibility probing of a live endpoint |
+| `webscan` | Benign, scope-gated probing of a web app: authorisation differentials, anonymous access, reflection, session rotation |
 | `cve` / `vulns` / `kev` | Look up one CVE, search NVD by keyword, browse the CISA exploited-in-the-wild catalogue |
 | `new` / `validate` / `build` | Scaffold, check and compile an awareness campaign |
 | `serve` / `report` / `purge` | Collect campaign results, summarise them, and delete them on a retention policy |
@@ -252,6 +254,7 @@ kit. The full policy is in [SECURITY.md](SECURITY.md).
 | `coldlight_codescan.py` · `coldlight_history.py` · `coldlight_aisec.py` | Static analysis, git history, AI/ML review ([docs/scanning.md](docs/scanning.md)) |
 | `coldlight_ioc.py` · `coldlight_stix.py` | Indicator packs and STIX import ([docs/indicators.md](docs/indicators.md)) |
 | `coldlight_web.py` · `coldlight_mail.py` | Web and email posture ([docs/web-and-mail.md](docs/web-and-mail.md)) |
+| `coldlight_webscan.py` · `coldlight_webimport.py` | Scope-gated web app probing, and importing another scanner's findings ([docs/web-app.md](docs/web-app.md)) |
 | `coldlight_scope.py` · `coldlight_canary.py` | The authorization gate and live probing ([docs/scope-and-probe.md](docs/scope-and-probe.md)) |
 | [`coldlight_detect.py`](coldlight_detect.py) | Purple-team layer ([docs/purple-team.md](docs/purple-team.md)) |
 | [`coldlight_vex.py`](coldlight_vex.py) | VEX triage and emitters ([docs/vex.md](docs/vex.md)) |
@@ -299,6 +302,7 @@ More on what the suite deliberately proves, and the mutation probes behind it:
 | | |
 |---|---|
 | [docs/install.md](docs/install.md) | Installing, the stdlib-only guarantee, and the two commands that need a checkout |
+| [docs/web-app.md](docs/web-app.md) | Web applications: what `webscan` probes, what it refuses to do, and how an external scanner's findings are carried |
 | [docs/console.md](docs/console.md) | The window, its wording, and freezing it into an exe |
 | [docs/assess.md](docs/assess.md) | `doctor` and `assess`: one command, eleven stages, honest exit codes |
 | [docs/assurance.md](docs/assurance.md) | The coverage ledger and the four rules that keep it honest |

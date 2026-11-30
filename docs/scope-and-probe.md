@@ -110,3 +110,17 @@ A clean run means little by design: six canaries resisted is six canaries
 resisted. Susceptibility is cheap to demonstrate and impossible to disprove
 this way, so the report says that rather than implying robustness.
 
+## Two commands run behind this gate
+
+`probe` is one. `webscan` is the other, and it works the same way: a
+`[webscan]` section in the same scope file, every URL re-checked immediately
+before each request, and a refusal reported rather than passed over in
+silence.
+
+```powershell
+coldlight webscan --scope scope.toml --dry-run
+```
+
+`webscan` sends only GET, HEAD, OPTIONS, TRACE and the one POST you declare
+as a login — a hard allowlist, not a setting. See
+[web-app.md](web-app.md) for what it tests and what it refuses to do.
