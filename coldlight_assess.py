@@ -1156,6 +1156,64 @@ def _write_manifest(run_result: AssessmentRun, out_dir: Path) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# What reaches the report
+#
+# These names were string literals inside _build_report, nine of them, and
+# nothing held them against STAGES. Because _artifacts cannot tell an unknown
+# stage name from a stage that did not run, a rename would have taken that
+# stage's findings out of the deliverable without a word -- and an added
+# stage would never have been collected. The campaign console shipped that
+# bug for real, assembling four of engagement's ten findings sources.
+#
+# So the names live here once, and tests/test_assess.py checks this table
+# against STAGES on one side and build_report's own signature on the other.
+# ---------------------------------------------------------------------------
+
+# Stage name -> the build_report parameter its findings arrive in. Many to
+# one on purpose: `dependencies` and `sbom` both describe third-party
+# components, and a reader does not care which file named them.
+REPORT_INPUTS: dict[str, str] = {
+    "dependencies": "vuln_paths",
+    "sbom": "vuln_paths",
+    "source code": "code_paths",
+    "git history": "history_paths",
+    "AI/ML systems": "ai_paths",
+    "indicators": "ioc_paths",
+    "AI runtime behaviour": "probe_paths",
+    "email posture": "mail_paths",
+    "web surface": "web_paths",
+}
+
+# Stages that produce no findings, and why. Named rather than simply left
+# out of the table above: an omission that has to be argued survives review,
+# and a bare one reads as a bug.
+STAGES_WITHOUT_FINDINGS: dict[str, str] = {
+    "awareness":
+        "Who ran the training program is not a vulnerability. It reaches "
+        "the report through hits_db, which renders it as exercise results "
+        "rather than as findings against a system.",
+    "detection artifacts":
+        "Sigma rules and an ATT&CK layer describe what the awareness "
+        "exercise does, not what is wrong with a scanned host. Folding them "
+        "in would imply a mapping that does not exist.",
+}
+
+# build_report parameters this command deliberately never fills, and why.
+# Both are real sources of findings -- they are simply not things an
+# unattended run can produce, which is a reason to leave the parameter empty
+# and NOT a reason for the ledger to call the area assessed.
+REPORT_INPUTS_NOT_FILLED: dict[str, str] = {
+    "webscan_paths":
+        "`webscan` needs two sets of live credentials and an `owns` map that "
+        "only somebody who knows the application can write. A stage that has "
+        "to run unattended cannot supply either.",
+    "web_import_paths":
+        "`web import` reads another tool's report from an engagement that "
+        "already happened. There is nothing for an unattended run to import.",
+}
+
+
 def _artifacts(stages: list[StageResult], name: str, suffix: str) -> list[str]:
     for stage in stages:
         if stage.name == name and stage.ok:
@@ -1179,29 +1237,25 @@ def _build_report(profile: Profile, out_dir: Path,
         scope=list(profile.scope),
     )
 
-    vuln_paths = (_artifacts(run_result.stages, "dependencies", ".json")
-                  + _artifacts(run_result.stages, "sbom", ".json"))
-    code_paths = _artifacts(run_result.stages, "source code", ".json")
-    ai_paths = _artifacts(run_result.stages, "AI/ML systems", ".json")
-    history_paths = _artifacts(run_result.stages, "git history", ".json")
-    probe_paths = _artifacts(run_result.stages, "AI runtime behaviour", ".json")
-    ioc_paths = _artifacts(run_result.stages, "indicators", ".json")
-    mail_paths = _artifacts(run_result.stages, "email posture", ".json")
-    web_paths = _artifacts(run_result.stages, "web surface", ".json")
+    # Every parameter in the table gets a key, including the ones no
+    # configured stage filled, so build_report is always called with the
+    # same shape and an empty list means "that stage produced nothing"
+    # rather than "nobody looked for it".
+    collected: dict[str, list[str]] = {
+        parameter: [] for parameter in REPORT_INPUTS.values()}
+    for stage_name, parameter in REPORT_INPUTS.items():
+        collected[parameter].extend(
+            _artifacts(run_result.stages, stage_name, ".json"))
 
     awareness_ok = any(s.name == "awareness" and s.ok
                        for s in run_result.stages)
 
     report = eng.build_report(
         engagement=engagement,
-        vuln_paths=vuln_paths,
-        code_paths=code_paths,
-        ai_paths=ai_paths,
-        history_paths=history_paths,
-        probe_paths=probe_paths,
-        ioc_paths=ioc_paths,
-        mail_paths=mail_paths,
-        web_paths=web_paths,
+        # Spread rather than re-typed: a second hand-written list of
+        # parameter names is a second thing to keep in step, which is the
+        # mistake this table exists to remove.
+        **collected,
         hits_db=profile.awareness_db if awareness_ok else None,
         vex_path=profile.vex_triage or None,
         extra_limitations=run_result.limitations(),

@@ -1437,3 +1437,176 @@ paths = ["src"]
         evidence = "late.toml"
 
     assert ra.merge_args(profile, Args()).evidence_file == "late.toml"
+
+
+# ---------------------------------------------------------------------------
+# What reaches the report
+#
+# The stage names used to be string literals inside _build_report, and
+# _artifacts answers [] for a name no stage has -- indistinguishable from a
+# stage that was not configured. So a rename would have taken a whole
+# category out of the deliverable silently.
+#
+# The campaign console shipped that exact bug: one hand-written list went
+# stale and it assembled four of engagement's ten findings sources. These
+# tests derive the agreement from STAGES and from build_report's signature,
+# so neither side can drift alone.
+# ---------------------------------------------------------------------------
+
+def _stage_names():
+    return [entry[0] for entry in ra.STAGES]
+
+
+def _findings_inputs():
+    """build_report's findings parameters, by signature.
+
+    Named `*_paths` and defaulted to () -- so an input nobody fills yields
+    no findings and raises nothing, which is why the omission has to be
+    caught here instead.
+    """
+    import inspect
+
+    import coldlight_engagement as eng
+
+    return {name for name, p
+            in inspect.signature(eng.build_report).parameters.items()
+            if name.endswith("_paths")}
+
+
+def test_every_mapped_stage_name_is_a_real_stage():
+    """A name in the table that no stage answers to collects nothing.
+
+    This is the rename case, and it is silent: _artifacts returns [] for an
+    unknown name exactly as it does for a stage that was not configured.
+    """
+    unknown = sorted(set(ra.REPORT_INPUTS) - set(_stage_names()))
+    assert not unknown, (
+        f"REPORT_INPUTS names {unknown}, which no stage in STAGES produces. "
+        f"If a stage was renamed, its findings are no longer reaching the "
+        f"report and nothing else will say so.")
+
+
+def test_every_stage_either_reaches_the_report_or_says_why_not():
+    """A stage whose findings nobody collects.
+
+    Every stage is one or the other, never neither: a stage that produces
+    findings is mapped, and one that does not has to argue the case.
+    """
+    accounted = set(ra.REPORT_INPUTS) | set(ra.STAGES_WITHOUT_FINDINGS)
+    orphans = [name for name in _stage_names() if name not in accounted]
+    assert not orphans, (
+        f"these stages run and their output reaches no report: {orphans}. "
+        f"Map each to a build_report parameter in REPORT_INPUTS, or give the "
+        f"reason it produces no findings in STAGES_WITHOUT_FINDINGS.")
+
+
+def test_no_stage_is_both_collected_and_excused():
+    """The two tables are a partition, so a stage cannot hide in both."""
+    both = sorted(set(ra.REPORT_INPUTS) & set(ra.STAGES_WITHOUT_FINDINGS))
+    assert not both, (
+        f"{both} are mapped to a report parameter AND listed as producing no "
+        f"findings. One of the two is wrong.")
+
+
+def test_every_findings_input_is_filled_or_excused():
+    """The direction the console had no test for.
+
+    engagement can grow a findings source -- it grew --webscan and
+    --web-import -- and an unfilled parameter defaults to () and reports
+    nothing. Leaving one empty is a decision, so it has to be a written one.
+    """
+    accounted = (set(ra.REPORT_INPUTS.values())
+                 | set(ra.REPORT_INPUTS_NOT_FILLED))
+    dropped = sorted(_findings_inputs() - accounted)
+    assert not dropped, (
+        f"build_report reads findings from {dropped} and `assess` never "
+        f"fills them. Map a stage to each in REPORT_INPUTS, or state in "
+        f"REPORT_INPUTS_NOT_FILLED why an unattended run cannot produce it.")
+
+
+def test_every_mapped_parameter_is_one_build_report_accepts():
+    """A typo in a table VALUE is a TypeError mid-assessment.
+
+    The call spreads this table, so a parameter name that does not exist
+    fails after every scan has already run. Here it fails in CI instead.
+    """
+    invented = sorted(set(ra.REPORT_INPUTS.values()) - _findings_inputs())
+    assert not invented, (
+        f"REPORT_INPUTS maps to {invented}, which build_report does not "
+        f"accept. The report call would raise after the whole run.")
+
+    unfillable = sorted(set(ra.REPORT_INPUTS_NOT_FILLED)
+                        - _findings_inputs())
+    assert not unfillable, (
+        f"REPORT_INPUTS_NOT_FILLED excuses {unfillable}, which is not a "
+        f"findings parameter. The excuse is for something that no longer "
+        f"exists.")
+
+
+def test_an_omission_has_to_be_argued_not_just_listed():
+    """What stops the two excuse tables being used to switch a test off.
+
+    Both are escape hatches, and an escape hatch that accepts "x" as the
+    reason is not one. Each entry has to read like a sentence somebody
+    wrote on purpose.
+    """
+    for table_name in ("STAGES_WITHOUT_FINDINGS", "REPORT_INPUTS_NOT_FILLED"):
+        table = getattr(ra, table_name)
+        assert table, f"{table_name} is empty; the tests that rely on it " \
+                      f"would pass for the wrong reason"
+        for key, reason in table.items():
+            assert isinstance(reason, str), f"{table_name}[{key!r}]"
+            assert len(reason) >= 60, (
+                f"{table_name}[{key!r}] gives {len(reason)} characters of "
+                f"reason. Say why, or map it instead of excusing it.")
+            assert reason.strip().endswith("."), (
+                f"{table_name}[{key!r}] does not end in a full stop, so it "
+                f"is probably a label rather than a reason.")
+
+
+def test_a_stages_artifact_arrives_in_the_parameter_the_table_names(
+        tmp_path, monkeypatch):
+    """The table is only worth anything if the collection follows it.
+
+    Checks the three cases that differ: a plain one-to-one stage, the two
+    stages that share `vuln_paths`, and a parameter no configured stage
+    filled -- which must be passed as an empty list, because "that stage
+    produced nothing" and "nobody looked" are not the same statement.
+    """
+    import coldlight_engagement as eng
+
+    captured = {}
+
+    class _Stub:
+        """Only what _build_report reads back off the report."""
+
+        findings: list = []
+
+    def fake_build_report(**kwargs):
+        captured.update(kwargs)
+        return _Stub()
+
+    monkeypatch.setattr(eng, "build_report", fake_build_report)
+
+    web = str(tmp_path / "web.json")
+    deps = str(tmp_path / "deps.json")
+    sbom = str(tmp_path / "sbom.json")
+
+    profile = ra.Profile(client="Acme", out_dir=str(tmp_path), formats=[])
+    run_result = ra.AssessmentRun(profile=profile, stages=[
+        ra.StageResult(name="web surface", artifacts=[web]),
+        ra.StageResult(name="dependencies", artifacts=[deps]),
+        ra.StageResult(name="sbom", artifacts=[sbom]),
+    ])
+
+    ra._build_report(profile, tmp_path, run_result)
+
+    assert captured["web_paths"] == [web]
+    assert sorted(captured["vuln_paths"]) == sorted([deps, sbom])
+    assert captured["code_paths"] == []
+
+    # The deliberately unfilled inputs are not passed at all, so their own
+    # default applies rather than this command asserting anything about them.
+    for name in ra.REPORT_INPUTS_NOT_FILLED:
+        assert name not in captured, (
+            f"{name} is listed as never filled and was passed anyway")
