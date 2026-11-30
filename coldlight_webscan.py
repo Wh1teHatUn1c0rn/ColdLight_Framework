@@ -672,17 +672,88 @@ def _reply_from(resp, raw: bytes, url: str, *,
 # The checks
 # ---------------------------------------------------------------------------
 
+def _redirect_target(reply: Reply, requested: str) -> str:
+    """Where a 3xx points, resolved, or "" if the reply is not a redirect."""
+    if not 300 <= reply.status < 400:
+        return ""
+    location = reply.headers.get("Location") or ""
+    return urllib.parse.urljoin(requested, location) if location else ""
+
+
+def _same_page(one: str, other: str) -> bool:
+    """Two URLs naming the same page, ignoring the query string.
+
+    Used only to compare a redirect target against the login URL the scope
+    file names, which is why this can be an exact comparison rather than a
+    guess about what a login page looks like.
+    """
+    if not one or not other:
+        return False
+    a = urllib.parse.urlsplit(one)
+    b = urllib.parse.urlsplit(other)
+    return ((a.scheme, a.netloc, a.path.rstrip("/"))
+            == (b.scheme, b.netloc, b.path.rstrip("/")))
+
+
+def _bounced_to_login(session: _Session, reply: Reply,
+                      requested: str) -> str:
+    """The login URL this reply was sent to instead, or "".
+
+    A request answered by the login page is not an answer about the URL
+    asked for -- which is the mistake behind all three of the wrong results
+    this function exists to prevent.
+    """
+    login = session.config.login
+    if login is None:
+        return ""
+    target = _redirect_target(reply, requested)
+    return target if _same_page(target, login.url) else ""
+
+
 def check_anonymous(session: _Session) -> list[CheckResult]:
     """Do endpoints declared as login-only answer without credentials?"""
     out: list[CheckResult] = []
     for url in session.config.authenticated_only:
-        reply = session.fetch(url, method="GET")
+        # follow=0 on purpose. Following the redirect was how this check
+        # came to grade a login page: the hop lands on login.php, that
+        # answers 200, and `reply.ok` then reads as "the endpoint answered
+        # anonymously" about an application enforcing its login correctly.
+        # A redirect away from the resource IS the answer here.
+        reply = session.fetch(url, method="GET", follow=0)
         if reply.error:
             out.append(CheckResult(
                 check=CHECK_ANONYMOUS, outcome=OUTCOME_INCONCLUSIVE,
                 title="Could not determine whether this endpoint requires a login",
                 url=url, detail=reply.error, requests=1))
             continue
+        bounced = _bounced_to_login(session, reply, url)
+        if bounced:
+            out.append(CheckResult(
+                check=CHECK_ANONYMOUS, outcome=OUTCOME_RESISTED,
+                title="Endpoint sent an anonymous request to the login page",
+                url=url,
+                detail=(f"HTTP {reply.status} to {bounced}, which is the "
+                        f"login URL named in the authorisation file. The "
+                        f"endpoint did not serve its content without "
+                        f"credentials."),
+                requests=1))
+            continue
+
+        elsewhere = _redirect_target(reply, url)
+        if elsewhere:
+            out.append(CheckResult(
+                check=CHECK_ANONYMOUS, outcome=OUTCOME_INCONCLUSIVE,
+                title="Anonymous request was redirected somewhere else",
+                url=url,
+                detail=(f"HTTP {reply.status} to {elsewhere}. A redirect on "
+                        f"its own does not say whether a login is enforced "
+                        f"-- it may be a login page, or canonicalisation, "
+                        f"or an upgrade to https. Name the login URL in the "
+                        f"[webscan.login] section and this check can tell "
+                        f"the difference."),
+                requests=1))
+            continue
+
         if reply.ok:
             out.append(CheckResult(
                 check=CHECK_ANONYMOUS, outcome=OUTCOME_VULNERABLE,
@@ -900,15 +971,47 @@ def _with_param(url: str, param: str, value: str) -> str:
 def check_reflection(session: _Session, token: str) -> list[CheckResult]:
     """Does an inert marker come back with its metacharacters unescaped?"""
     out: list[CheckResult] = []
+    # Most reflection surfaces worth testing are behind a login. This check
+    # sent nothing at all, so on any such application it was bounced to the
+    # login page, found no marker there, and reported the parameter clean --
+    # a pass for a check that never reached the endpoint.
+    #
+    # The first configured identity is used when there is one. First rather
+    # than all: reflection is a property of the page, not of who asked, and
+    # repeating every probe per identity would multiply the requests sent at
+    # somebody's application for no extra answer.
+    identity = (session.config.identities[0]
+                if session.config.identities else None)
+    as_who = dict(identity.headers) if identity else None
+    whose = f" as {identity.name}" if identity else " with no credentials"
+
     for target in session.config.reflect:
         for param in target.params:
             plain = _with_param(target.url, param, token)
-            first = session.fetch(plain, method="GET")
+            first = session.fetch(plain, method="GET", headers=as_who,
+                                  follow=0)
             if first.error:
                 out.append(CheckResult(
                     check=CHECK_REFLECTION, outcome=OUTCOME_INCONCLUSIVE,
                     title=f"Could not test the {param} parameter",
                     url=target.url, detail=first.error, requests=1))
+                continue
+
+            bounced = _bounced_to_login(session, first, plain)
+            elsewhere = _redirect_target(first, plain)
+            if bounced or elsewhere:
+                out.append(CheckResult(
+                    check=CHECK_REFLECTION, outcome=OUTCOME_INCONCLUSIVE,
+                    title=(f"The {param} parameter could not be reached"),
+                    url=target.url, identity=identity.name if identity else "",
+                    detail=(f"The request{whose} was answered with HTTP "
+                            f"{first.status} to "
+                            f"{bounced or elsewhere} rather than by the page "
+                            f"itself, so the marker was never put in front "
+                            f"of this parameter. This is not a pass: the "
+                            f"parameter is untested. Give the identity "
+                            f"section a session that can reach the page."),
+                    requests=1))
                 continue
 
             if token not in first.body:
@@ -927,7 +1030,8 @@ def check_reflection(session: _Session, token: str) -> list[CheckResult]:
             # Reflected. Only now send the metacharacters.
             probe = reflection_probe(token)
             second = session.fetch(
-                _with_param(target.url, param, probe), method="GET")
+                _with_param(target.url, param, probe), method="GET",
+                headers=as_who, follow=0)
             if second.error:
                 out.append(CheckResult(
                     check=CHECK_REFLECTION, outcome=OUTCOME_INCONCLUSIVE,
@@ -1002,6 +1106,35 @@ def check_session(session: _Session) -> list[CheckResult]:
             check=CHECK_SESSION, outcome=OUTCOME_INCONCLUSIVE,
             title="The login request could not be completed",
             url=login.url, detail=after.error, requests=2)]
+
+    # A login that failed still gets a new session from most frameworks, so
+    # "the cookie changed" is not evidence of rotation unless the login
+    # worked. Being sent back to the login page is the clearest sign it did
+    # not -- and it is exact, because the scope file named that URL.
+    # A redirect back to the login URL means the credentials were
+    # rejected, and a new session identifier after a failed login is not
+    # rotation.
+    #
+    # NOT every failure looks like that. An application that answers a bad
+    # login with 200 and re-renders the form -- DVWA does -- is
+    # indistinguishable here from one that answers a GOOD login with 200,
+    # which many APIs do. Guessing from the status alone reported correct
+    # logins as failures, so this guard covers only the case it can be
+    # sure about. Proving the rest means spending a request on an
+    # authenticated page with the new cookie; see the notes.
+    returned = _bounced_to_login(session, after, login.url)
+    if returned:
+        return [CheckResult(
+            check=CHECK_SESSION, outcome=OUTCOME_INCONCLUSIVE,
+            title="The login did not succeed, so rotation was not tested",
+            url=login.url,
+            detail=(f"HTTP {after.status} back to {returned}. The "
+                    f"credentials were rejected, or the form needs a value "
+                    f"this check does not send -- a CSRF token read from "
+                    f"the page is the usual one. A new session identifier "
+                    f"after a failed login is not rotation, so nothing is "
+                    f"concluded here."),
+            requests=2)]
 
     post = _cookie_value(after.headers, login.cookie)
 

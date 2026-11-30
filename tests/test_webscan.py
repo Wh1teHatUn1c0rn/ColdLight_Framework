@@ -713,7 +713,11 @@ def test_a_redirect_to_an_unauthorised_host_is_refused(tmp_path):
         return FakeReply(302, "", {"Location":
                                    "https://evil.example.test/x"}, url)
 
-    app = FakeApp(**{"/api/customers": redirecting})
+    # Aimed at an owned object rather than a login-only endpoint: the
+    # anonymous check no longer follows redirects at all, so it is no
+    # longer the check that exercises the gate on a hop. The authorisation
+    # differential still follows, and the gate still has to hold there.
+    app = FakeApp(**{"/api/orders/1001": redirecting})
     result, _ = run(tmp_path, app=app)
     assert not any(e["path"] == "/x" for e in app.log)
     assert any(not d["allowed"] and "evil" in d["target"]
@@ -1375,3 +1379,112 @@ def test_a_report_that_states_no_coverage_reads_partial(tmp_path):
 
     assert row.status == asr.STATUS_PARTIAL
     assert "coverage is unknown" in row.reason
+
+
+# ---------------------------------------------------------------------------
+# Answered by the login page, not by the endpoint
+#
+# Found by running this against DVWA, which enforces its login correctly and
+# which this scanner accused of not doing so. Every one of the three wrong
+# results graded the login page as though it were the resource asked for.
+# ---------------------------------------------------------------------------
+
+def _to_login(method, query, cookie, url):
+    return FakeReply(302, "", {"Location": f"{HOST}/login"}, url)
+
+
+def test_an_endpoint_that_bounces_an_anonymous_request_is_not_a_finding(
+        tmp_path):
+    """The false HIGH DVWA produced.
+
+    The anonymous request was redirected to login.php, the hop was
+    followed, login.php answered 200, and `reply.ok` read as "answered
+    anonymously" -- against an application whose login works. Two
+    endpoints produced byte-identical 1342-byte bodies, which was the
+    login page twice.
+    """
+    app = FakeApp(**{"/api/customers": _to_login})
+    result, _ = run(tmp_path, app=app)
+
+    anon = [r for r in result.results if r.check == ws.CHECK_ANONYMOUS
+            and "customers" in r.url]
+    assert len(anon) == 1
+    assert anon[0].outcome == ws.OUTCOME_RESISTED, (
+        f"a bounce to the login page reads as {anon[0].outcome}")
+    assert "login URL named in the authorisation file" in anon[0].detail
+    assert not [f for f in ws.findings(result)
+                if f.check == ws.CHECK_ANONYMOUS and "customers" in f.url]
+
+
+def test_a_redirect_somewhere_other_than_the_login_is_inconclusive(tmp_path):
+    """A redirect alone says nothing about whether a login is enforced.
+
+    It may be canonicalisation or an upgrade to https. Only the login URL
+    the scope file names makes it an answer, so without that match this is
+    neither a finding nor a pass.
+    """
+    def elsewhere(method, query, cookie, url):
+        return FakeReply(302, "", {"Location": f"{HOST}/somewhere"}, url)
+
+    app = FakeApp(**{"/api/customers": elsewhere})
+    result, _ = run(tmp_path, app=app)
+
+    anon = [r for r in result.results if r.check == ws.CHECK_ANONYMOUS
+            and "customers" in r.url]
+    assert anon[0].outcome == ws.OUTCOME_INCONCLUSIVE
+    assert "/somewhere" in anon[0].detail
+
+
+def test_reflection_is_probed_as_an_identity_when_one_is_configured(
+        tmp_path):
+    """The false clean DVWA produced.
+
+    The reflection check sent no credentials, so on an application whose
+    reflecting page is behind a login it was bounced, found no marker on
+    the login page, and reported the parameter not reflected -- a pass for
+    a check that never reached the endpoint.
+    """
+    def behind_login(method, query, cookie, url):
+        if "session=" not in cookie:
+            return FakeReply(302, "", {"Location": f"{HOST}/login"}, url)
+        return FakeReply(200, f"<html><body>Hi {query.get('q','')}</body>"
+                              f"</html>", {"Content-Type": "text/html"}, url)
+
+    app = FakeApp(**{"/search": behind_login})
+    result, app = run(tmp_path, app=app)
+
+    hits = [f for f in ws.findings(result) if f.check == ws.CHECK_REFLECTION]
+    assert hits, "the reflecting page behind a login was never reached"
+    # And it went as a named identity, with that identity's cookie.
+    probes = [e for e in app.log if e["path"] == "/search"]
+    assert probes and all("session=" in e["cookie"] for e in probes)
+
+
+def test_a_reflection_probe_that_is_bounced_is_not_a_pass(tmp_path):
+    """Unreachable is not clean."""
+    app = FakeApp(**{"/quiet": _to_login})
+    result, _ = run(tmp_path, app=app)
+
+    quiet = [r for r in result.results if r.check == ws.CHECK_REFLECTION
+             and "quiet" in r.url]
+    assert quiet[0].outcome == ws.OUTCOME_INCONCLUSIVE
+    assert "not a pass" in quiet[0].detail
+
+
+def test_a_login_bounced_back_to_itself_is_not_rotation(tmp_path):
+    """A failed login still gets a new session from most frameworks.
+
+    Reporting that as rotation is a pass for something never observed.
+    """
+    def rejects(method, query, cookie, url):
+        if method == "POST":
+            return FakeReply(302, "", {"Location": f"{HOST}/login",
+                                       "Set-Cookie": "session=NEW-9"}, url)
+        return FakeReply(200, "form", {"Set-Cookie": "session=PRE-1"}, url)
+
+    app = FakeApp(**{"/login": rejects})
+    result, _ = run(tmp_path, app=app)
+
+    session = [r for r in result.results if r.check == ws.CHECK_SESSION]
+    assert session[0].outcome == ws.OUTCOME_INCONCLUSIVE
+    assert "did not succeed" in session[0].title
