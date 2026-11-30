@@ -998,3 +998,63 @@ def test_the_page_this_project_ships_is_clean():
         (f.rule_id, f.line) for f in findings.findings]
 
 
+# ---------------------------------------------------------------------------
+# Path traversal: request DATA, not a variable called request
+#
+# This rule had no test, and it accepted any method named `open` with a
+# variable named `request` in the call. It then flagged this project's own
+# source -- `self.opener.open(request, timeout=...)`, a urllib HTTP opener
+# -- as a filesystem path built from request data, and failed the dogfood
+# job that scans ColdLight with ColdLight.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    'open(request.args["f"])',
+    'open(os.path.join(UPLOADS, request.form["name"]))',
+    'send_file(request.args.get("p"))',
+])
+def test_a_path_built_from_request_data_is_still_a_finding(line, tmp_path):
+    """The rule's actual job, kept intact by the narrowing."""
+    findings = _scan(tmp_path, "views.py", line + "\n")
+    assert "PATH-TRAVERSAL" in _rule_ids(findings), line
+
+
+@pytest.mark.parametrize("line", [
+    "fs.readFileSync(req.query.path)",
+    "res.sendFile(req.params.file)",
+])
+def test_the_node_shapes_still_fire(line, tmp_path):
+    findings = _scan(tmp_path, "server.js", line + "\n")
+    assert "PATH-TRAVERSAL" in _rule_ids(findings), line
+
+
+@pytest.mark.parametrize("line", [
+    "with self.opener.open(request, timeout=self.config.timeout) as resp:",
+    "reply = self.opener.open(request)",
+])
+def test_an_http_opener_is_not_a_filesystem_path(line, tmp_path):
+    """The false positive, named after what it actually was.
+
+    A urllib opener takes a Request object; nothing here touches a path.
+    The giveaway is that `request` is passed whole rather than indexed, so
+    the rule now asks for the dereference that a traversal needs.
+    """
+    findings = _scan(tmp_path, "client.py", line + "\n")
+    assert "PATH-TRAVERSAL" not in _rule_ids(findings), line
+
+
+def test_the_scanner_does_not_flag_its_own_http_client(tmp_path):
+    """Dogfood, as a unit test.
+
+    The real line from coldlight_webscan.py that failed CI. Checked here so
+    the next person to widen this rule finds out before a push does.
+    """
+    from pathlib import Path as _P
+    root = _P(__file__).resolve().parent.parent
+    source = (root / "coldlight_webscan.py").read_text(encoding="utf-8")
+    assert "self.opener.open(request" in source, (
+        "the line this test is about has moved; re-point it")
+
+    findings = _scan(tmp_path, "webscan_excerpt.py", source)
+    traversal = [f for f in findings if f.rule_id == "PATH-TRAVERSAL"]
+    assert not traversal, [f.line for f in traversal]

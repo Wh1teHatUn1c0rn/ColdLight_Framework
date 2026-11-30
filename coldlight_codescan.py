@@ -400,9 +400,17 @@ RULES: list[Rule] = [
     Rule(
         "PATH-TRAVERSAL", "MEDIUM", "CWE-22",
         "Filesystem path built from request data",
+        # The request has to be USED, not merely present: request.args[..]
+        # or req.query.path, never a bare `request` passed as an object.
+        #
+        # Accepting the bare name cost a false positive on this project's
+        # own source -- `self.opener.open(request, timeout=...)`, a urllib
+        # HTTP opener, reported as a filesystem path built from request
+        # data, which failed the dogfood job. A scanner that cries wolf
+        # about its own codebase is the worst advertisement it can write.
         _rx(
             r"(?i)\b(?:open|send_file|sendFile|readFile(?:Sync)?|createReadStream)\s*\("
-            r"[^)\n]*\b(?:request|req)\b[^)\n]*\)"
+            r"[^)\n]*\b(?:request|req)\s*[.\[][^)\n]*\)"
         ),
         "Resolve the path and confirm it stays inside the intended directory "
         "(os.path.realpath + prefix check) before opening it.",
