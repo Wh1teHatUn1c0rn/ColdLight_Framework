@@ -97,6 +97,10 @@ def _runnable(key, tmp_path):
     state = _state(reports_dir=str(tmp_path / "reports"))
     if key == "scope_init":
         state.scope_file = str(tmp_path / "fresh-scope.toml")
+    if key == "webimport":
+        report = tmp_path / "zap.json"
+        report.write_text("{}", encoding="utf-8")
+        state.import_file = str(report)
     if key == "engagement":
         folder = Path(state.reports_dir)
         folder.mkdir(parents=True, exist_ok=True)
@@ -458,6 +462,7 @@ def test_the_whole_surface_is_declared_and_described():
     assert [s.key for s in gui.STEPS] == [
         "new", "validate", "build", "qr", "serve", "report",
         "mail", "web", "scope_init", "scope_check", "scope_target",
+        "webscan", "webimport",
         "code", "engagement", "deps", "cve", "vulns", "kev"]
     for step in gui.STEPS:
         assert step.label and step.blurb
@@ -1182,9 +1187,13 @@ def test_the_two_path_questions_stay_apart(tmp_path):
     folder = str(tmp_path)
 
     # Carried, but no step writes it: there is a path to look for...
-    assert gui.artifact_path(folder, "webscan") is not None
+    #
+    # This used to use webscan, until the console gained a step that writes
+    # it. The invariant is unchanged; the example had to move to a name that
+    # is still only ever produced from the command line.
+    assert gui.artifact_path(folder, "ioc") is not None
     # ...and no step that writes one.
-    assert gui.report_path(folder, "webscan") is None
+    assert gui.report_path(folder, "ioc") is None
 
     # A step that does write: both agree.
     assert gui.report_path(folder, "web") == gui.artifact_path(folder, "web")
@@ -1390,3 +1399,92 @@ def test_the_output_pane_can_reach_a_line_wider_than_itself():
     assert 'xscrollcommand=out_x.set' in source, (
         "the scrollbar exists but the text widget does not drive it, so it "
         "will never move")
+
+
+# ---------------------------------------------------------------------------
+# The web application tab
+#
+# Left out of the console at first on the reasoning that a window cannot ask
+# for two sets of credentials and an `owns` map. It does not have to: all of
+# that lives in the permission file, and the command takes one path to it --
+# which this window already collected for `scope check`.
+# ---------------------------------------------------------------------------
+
+def test_webscan_passes_the_permission_file_and_nothing_else(tmp_path):
+    """One path. The credentials stay in the file.
+
+    If this window ever grows cookie fields of its own, they would be in
+    argv and therefore in the process list -- the thing the collector's
+    tokens were moved out of.
+    """
+    scope = tmp_path / "scope.toml"
+    scope.write_text("x", encoding="utf-8")
+    state = _state(scope_file=str(scope), reports_dir=str(tmp_path))
+
+    argv = gui.argv_for(gui.STEPS_BY_KEY["webscan"], state, _usable())
+
+    assert argv[2] == "webscan"
+    assert "--scope" in argv
+    assert argv[argv.index("--scope") + 1] == str(scope)
+    assert "--json" in argv
+    assert argv[argv.index("--json") + 1].endswith("webscan.json")
+    for part in argv:
+        assert "Cookie" not in part and "session=" not in part
+
+
+def test_webscan_offers_a_dry_run(tmp_path):
+    """The console's own ethic, and the safest way to meet this command.
+
+    It prints the exact requests and sends none, which is what somebody
+    pointing a scanner at a system for the first time should be able to do
+    from a window.
+    """
+    scope = tmp_path / "scope.toml"
+    scope.write_text("x", encoding="utf-8")
+    state = _state(scope_file=str(scope), reports_dir=str(tmp_path),
+                   webscan_dry_run=True)
+
+    assert "--dry-run" in gui.argv_for(gui.STEPS_BY_KEY["webscan"], state,
+                                       _usable())
+
+    state.webscan_dry_run = False
+    assert "--dry-run" not in gui.argv_for(gui.STEPS_BY_KEY["webscan"],
+                                           state, _usable())
+
+
+def test_the_import_step_names_the_report_and_writes_a_findings_file(
+        tmp_path):
+    report = tmp_path / "zap.json"
+    report.write_text("{}", encoding="utf-8")
+    state = _state(import_file=str(report), reports_dir=str(tmp_path))
+
+    argv = gui.argv_for(gui.STEPS_BY_KEY["webimport"], state, _usable())
+
+    assert argv[2:4] == ["web", "import"]
+    assert argv[4] == str(report)
+    assert argv[argv.index("--json") + 1].endswith("webimport.json")
+
+
+def test_neither_step_runs_without_the_file_it_needs(tmp_path):
+    """Refuse and say which file, rather than failing inside the command."""
+    missing = str(tmp_path / "nope.toml")
+
+    why = gui.blockers(gui.STEPS_BY_KEY["webscan"],
+                       _state(scope_file=missing), _usable())
+    assert any("No such permission file" in reason for reason in why), why
+
+    why = gui.blockers(gui.STEPS_BY_KEY["webimport"],
+                       _state(import_file=""), _usable())
+    assert any("Choose the report" in reason for reason in why), why
+
+
+def test_what_the_window_writes_is_what_the_assembly_carries():
+    """The two lists this console got wrong twice before.
+
+    A step that writes a findings file whose name the assembly does not
+    know is a report found and dropped -- which is exactly what happened to
+    web.json, and then to six more.
+    """
+    for key in ("webscan", "webimport"):
+        assert key in gui.REPORT_FILES, f"{key} writes nothing"
+        assert key in gui.REPORT_SOURCES, f"{key} is written and not carried"

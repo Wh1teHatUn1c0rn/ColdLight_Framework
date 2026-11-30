@@ -224,6 +224,33 @@ STEPS: tuple[Step, ...] = (
          "refused -- you opt systems in, never out.",
          "Paste the full address you are about to test, including https://."),
 
+    # --- web application --------------------------------------------------
+    Step("webscan", "Probe a web application",
+         "Sends a small number of harmless requests to the addresses named "
+         "in your permission file and answers four questions: do pages you "
+         "marked as needing a login answer without one, can one account "
+         "read another account's data, is anything you type echoed back "
+         "into the page unescaped, and does the session identifier change "
+         "when you log in. Nothing is attacked, no data is taken, and a "
+         "question it could not settle is reported as unsettled rather "
+         "than as a pass.",
+         "Everything it needs -- the addresses, each account's cookie, and "
+         "which object belongs to which account -- goes in the permission "
+         "file, not in this window. Make one with Start a permission "
+         "record on the Exposure tab, then open it in an editor and fill "
+         "in the [webscan] section; the template explains each field. Tick "
+         "Dry run first: it prints the exact requests it would send and "
+         "sends none of them."),
+    Step("webimport", "Read another scanner's report",
+         "Folds findings from ZAP, Nuclei or anything that writes SARIF "
+         "into your report, keeping that tool's name against every row it "
+         "contributed. ColdLight did not run that scan and the report says "
+         "so, so the coverage statement cannot be read as though it did.",
+         "Point it at the JSON file the other tool wrote. The format is "
+         "recognised by what is inside the file rather than by its name, "
+         "so a .json from any of the three works. Severities stay as that "
+         "tool graded them and are never re-scored here."),
+
     # --- known problems ---------------------------------------------------
     Step("code", "Risky patterns and leaked passwords in your code",
          "Reads your source files for patterns that commonly cause security "
@@ -289,6 +316,14 @@ TABS: tuple[Tab, ...] = (
         "anything active is run. Everything here reads public records or "
         "makes an ordinary visit -- nothing is attacked.",
         ("mail", "web", "scope_init", "scope_check", "scope_target")),
+    Tab("web_app", "Web application",
+        "Active checks against a web application you have written "
+        "permission to test, and a way to bring in another scanner's "
+        "findings. Everything on the Exposure tab reads public records or "
+        "pays an ordinary visit; the first of these signs in and sends "
+        "requests as a user, which is why it refuses to start without a "
+        "permission file naming the targets.",
+        ("webscan", "webimport")),
     Tab("vulns", "Known problems",
         "Software with publicly known security problems, and what to upgrade "
         "to. These are lookups against public databases -- your code and your "
@@ -472,6 +507,9 @@ class State:
     web_no_cve: bool = False
     scope_file: str = "scope.toml"
     scope_target: str = ""
+    # web application
+    webscan_dry_run: bool = False
+    import_file: str = ""
     # vulnerabilities
     deps_path: str = "."
     deps_fail_on: str = "high"
@@ -605,6 +643,16 @@ def blockers(step: Step, state: State, interp: Interpreter | None = None) -> lis
             out.append(f"No such scope file: {state.scope_file}")
     if step.key == "scope_target" and not state.scope_target.strip():
         out.append("Give the URL to ask about.")
+    if step.key == "webscan":
+        if not state.scope_file.strip():
+            out.append("Choose the permission file that names the targets.")
+        elif not Path(state.scope_file).is_file():
+            out.append(f"No such permission file: {state.scope_file}")
+    if step.key == "webimport":
+        if not state.import_file.strip():
+            out.append("Choose the report the other scanner wrote.")
+        elif not Path(state.import_file).is_file():
+            out.append(f"No such report: {state.import_file}")
     if step.key == "deps":
         if not state.deps_path.strip():
             out.append("Give the directory to read manifests from.")
@@ -657,7 +705,7 @@ REPORT_FORMATS = ("html", "md", "json")
 # deliberately absent: those answer a question about the world, not a
 # question about your system, so folding them into an assessment report
 # would overstate what was examined.
-REPORT_FILES = ("deps", "code", "mail", "web")
+REPORT_FILES = ("deps", "code", "mail", "web", "webscan", "webimport")
 
 # Every findings file the assembly will carry, and the flag `engagement`
 # reads it with.
@@ -701,16 +749,16 @@ REPORT_SOURCES = {
     # so two names may share one. Not the `vulns` step, which is a product
     # search and writes nothing at all.
     "vuln": "--vuln",
-    # Never written by this window -- no step runs these -- and carried
-    # anyway when the operator leaves one in the folder. `webscan` wants two
-    # sets of live credentials and an `owns` map, and `web import` wants a
-    # report from an engagement that already happened; neither is something
-    # a window with a Browse button can ask for, which is why they are not
-    # steps here. That is a reason not to RUN them, never a reason to leave
-    # their findings out of the deliverable.
-    "ai": "--ai",
+    # Also written by a step now, on the Web application tab. They were
+    # left out of the window on the reasoning that it could not ask for two
+    # sets of credentials and an `owns` map -- which was wrong, because it
+    # does not have to: all of that goes in the permission file, and the
+    # command takes one path to it, which this window already collects.
     "webscan": "--webscan",
     "webimport": "--web-import",
+    # Still command line only. Each needs an input this window has nowhere
+    # to ask for yet.
+    "ai": "--ai",
     "probe": "--probe",
     "history": "--history",
     "ioc": "--ioc",
@@ -866,6 +914,16 @@ def argv_for(step: Step, state: State,
         return argv + _report_args(step, state)
     if step.key == "code":
         argv += ["scan", "code", state.code_path.strip()]
+        return argv + _report_args(step, state)
+    if step.key == "webscan":
+        # One path. The credentials and the `owns` map are inside it, which
+        # is why this window never asks for them.
+        argv += ["webscan", "--scope", state.scope_file.strip()]
+        if state.webscan_dry_run:
+            argv.append("--dry-run")
+        return argv + _report_args(step, state)
+    if step.key == "webimport":
+        argv += ["web", "import", state.import_file.strip()]
         return argv + _report_args(step, state)
     if step.key == "engagement":
         argv += ["engagement"] + assembled_sources(state.reports_dir)
@@ -1438,6 +1496,44 @@ def launch(argv: list[str] | None = None) -> int:
     ttk.Button(box, text="Is it covered?", command=go("scope_target")).grid(
         row=4, column=1, sticky="w", pady=(8, 0))
     guide_for(box, 5, "scope_init", span=3)
+
+    # --- web application --------------------------------------------------
+    f = tab_for("web_app")
+
+    box = section(f, 1, "Probe a web application")
+    ttk.Label(box, text=STEPS_BY_KEY["webscan"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Permission file", "scope_file", "scope.toml",
+              width=38)
+    ttk.Button(box, text="Browse...", command=pick_scope).grid(
+        row=1, column=2, sticky="w", padx=(8, 0))
+    add_flag(box, 2, "Dry run -- print what would be sent, send nothing",
+             "webscan_dry_run")
+    ttk.Button(box, text="Probe the application",
+               command=go("webscan")).grid(
+        row=3, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 4, "webscan", span=3)
+
+    box = section(f, 2, "Read another scanner's report")
+    ttk.Label(box, text=STEPS_BY_KEY["webimport"].blurb, wraplength=760,
+              justify="left", foreground="#555").grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    add_field(box, 1, "Report file", "import_file", width=38)
+
+    def pick_import():
+        chosen = filedialog.askopenfilename(
+            title="Choose a scanner report",
+            filetypes=[("Scanner report", "*.json *.jsonl *.sarif"),
+                       ("All files", "*.*")])
+        if chosen:
+            fields["import_file"].set(chosen)
+
+    ttk.Button(box, text="Browse...", command=pick_import).grid(
+        row=1, column=2, sticky="w", padx=(8, 0))
+    ttk.Button(box, text="Read the report", command=go("webimport")).grid(
+        row=2, column=1, sticky="w", pady=(8, 0))
+    guide_for(box, 3, "webimport", span=3)
 
     # --- vulnerabilities -------------------------------------------------
     f = tab_for("vulns")
