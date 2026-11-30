@@ -33,10 +33,17 @@ campaigns/
 
 # Scan reports and generated documents (regenerate them; don't commit)
 vuln.json
+deps.json
 code.json
 mail.json
+web.json
+webscan.json
+webimport.json
 report.html
 report.md
+engagement.html
+engagement.md
+engagement.json
 attack_layer.json
 checklist.md
 worksheet.md
@@ -50,6 +57,25 @@ poster.svg
 *.p12
 *.pem
 *.key
+
+# Authorisation / scope files -- treat as credential-bearing.
+#
+# A scope file names the engagement ticket and whoever signed it off, and its
+# [probe] and [webscan] sections are designed to hold live session cookies,
+# bearer tokens and a login body. One of those committed to a public
+# repository is a credential leak, and it would also publish a client's
+# authorisation reference.
+#
+# The template is generated, so there is normally nothing to commit:
+#   coldlight scope --init scope.toml
+#
+# If a team genuinely wants one under review -- the same argument as the
+# baseline below -- check by hand that it carries no header values and no
+# login body, then force it in:
+#   git add -f scope.toml
+scope.toml
+scope-*.toml
+*-scope.toml
 
 # DELIBERATELY NOT IGNORED:
 #   .coldlight/baseline.json  -- the accepted-findings baseline is meant to be
