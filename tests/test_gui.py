@@ -162,14 +162,24 @@ def test_a_command_is_a_list_of_strings(key, tmp_path):
 # Tokens on screen
 # ---------------------------------------------------------------------------
 
-def test_tokens_are_masked_in_the_echoed_command():
+def test_tokens_are_not_in_the_echoed_command():
     """The window prints the command it is about to run, which is the honest
-    thing to do and would otherwise put both tokens into a screenshot."""
+    thing to do and would otherwise put both tokens into a screenshot.
+
+    This asserted `shown.count("***") == 2` while the tokens were passed as
+    --token and --admin-token. They travel in the environment now, so there
+    is nothing in the command to mask: the intent is met more strongly than
+    by masking, and asserting the masks would pin the weaker mechanism.
+    redact() is still exercised, for an operator who passes the flags by
+    hand -- see the tests below and test_a_secret_flag_with_no_value.
+    """
     argv = gui.argv_for(gui.STEPS_BY_KEY["serve"], _state(), _usable())
     shown = gui.redact(argv)
     assert "i" * 24 not in shown
     assert "d" * 24 not in shown
-    assert shown.count("***") == 2
+    assert "i" * 24 not in argv and "d" * 24 not in argv, (
+        "the command itself carries a token, so masking the echo is the "
+        "only thing standing between it and a screenshot")
 
 
 def test_redacting_does_not_change_the_command_that_runs():
@@ -1210,3 +1220,131 @@ def test_the_console_doc_lists_the_names_the_console_looks_for():
         f"docs/console.md and REPORT_SOURCES disagree.\n"
         f"  in the code, not in the doc: {sorted(expected - documented)}\n"
         f"  in the doc, not in the code: {sorted(documented - expected)}")
+
+
+# ---------------------------------------------------------------------------
+# Where the collector's two tokens travel
+#
+# They used to be argv. `coldlight serve` has read COLDLIGHT_TOKEN and
+# COLDLIGHT_ADMIN_TOKEN all along, and the CLI's own --token help says to
+# prefer them because the flag is "visible in `ps` to every local user" --
+# so the window was using the one option the project warns against, for the
+# whole life of a server left running "for as long as the test does".
+#
+# redact() masking those flags shows the exposure was known. It closed the
+# display channel and left the process table open, and that is the one that
+# needs nobody looking over a shoulder.
+# ---------------------------------------------------------------------------
+
+def test_no_collector_token_reaches_the_command_line():
+    """The regression. Any local account can read argv."""
+    state = _state(ingest_token="i" * 24, admin_token="d" * 24)
+    argv = gui.argv_for(gui.STEPS_BY_KEY["serve"], state, _usable())
+
+    assert "--token" not in argv
+    assert "--admin-token" not in argv
+    leaked = [part for part in argv
+              if "i" * 24 in part or "d" * 24 in part]
+    assert not leaked, f"a token is still in argv: {leaked}"
+
+
+def test_the_serve_step_delivers_both_tokens_to_the_collector():
+    """The other half, and nothing pinned it before.
+
+    Behavioural rather than by name: the collector is handed the Namespace
+    the new argv produces -- no token flags on it at all -- with the
+    environment the console builds, and has to resolve both. If either side
+    renames its variable this fails here instead of at an operator's
+    machine, where it would read as "serve needs an ingest token".
+    """
+    import argparse
+    import os
+
+    import coldlight_collector as col
+
+    state = _state(ingest_token="i" * 24, admin_token="d" * 24)
+    env = gui.child_env(gui.STEPS_BY_KEY["serve"], state)
+
+    # What `serve` now parses: the flags are gone.
+    args = argparse.Namespace(token=None, token_file=None,
+                              admin_token=None, admin_token_file=None)
+
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        assert col.resolve_token(args) == "i" * 24
+        assert col.resolve_admin_token(args) == "d" * 24
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def test_the_child_environment_adds_to_the_real_one_rather_than_replacing_it():
+    """A replacement environment is a child that cannot start.
+
+    Also a copy: handing out os.environ itself would let this leak the
+    tokens into the parent process for every later step.
+    """
+    import os
+
+    state = _state(ingest_token="i" * 24, admin_token="d" * 24)
+    env = gui.child_env(gui.STEPS_BY_KEY["serve"], state)
+
+    for name in os.environ:
+        if name.startswith("COLDLIGHT_"):
+            continue
+        assert name in env, f"the child would lose {name}"
+
+    env["COLDLIGHT_TOKEN"] = "mutated"
+    assert os.environ.get("COLDLIGHT_TOKEN") != "mutated"
+
+
+def test_only_the_serve_step_is_given_the_tokens():
+    """Derived from STEPS, so a step added later is covered.
+
+    Every other step inherits the console's own environment, which carries
+    neither token -- there is no reason for a dependency scan to hold the
+    dashboard credential.
+    """
+    state = _state(ingest_token="i" * 24, admin_token="d" * 24)
+    for step in gui.STEPS:
+        env = gui.child_env(step, state)
+        if step.key == "serve":
+            assert env is not None
+            continue
+        assert env is None, f"{step.key} was handed an environment"
+
+
+def test_an_empty_dashboard_token_is_left_unset_not_blank():
+    """Unset means "generate one and print it", which is the better default.
+
+    An empty string would read as a token the operator chose, and the
+    collector would have no way to tell the two apart.
+    """
+    state = _state(ingest_token="i" * 24, admin_token="")
+    env = gui.child_env(gui.STEPS_BY_KEY["serve"], state)
+
+    assert env["COLDLIGHT_TOKEN"] == "i" * 24
+    assert "COLDLIGHT_ADMIN_TOKEN" not in env
+
+
+def test_the_launch_hands_the_environment_to_the_child():
+    """The one line that makes the rest of this effective.
+
+    child_env() can be exactly right and the tokens still never arrive if
+    the Popen call does not pass it. A test run has no window, so this is
+    asserted against the source rather than by launching anything: crude,
+    and it pins the single line a careless edit would drop in silence while
+    every other test here kept passing.
+    """
+    source = (ROOT / "coldlight_gui.py").read_text(encoding="utf-8")
+
+    launches = [line.strip() for line in source.splitlines()
+                if "subprocess.Popen(" in line]
+    assert len(launches) == 1, (
+        f"expected one place that starts a child process, found "
+        f"{len(launches)}: {launches}")
+    assert "env=child_env(step, state)" in source, (
+        "the console builds a child environment and never hands it to "
+        "Popen, so the collector would be started with neither token")

@@ -845,11 +845,11 @@ def argv_for(step: Step, state: State,
             argv += ["--out", state.qr_out.strip()]
         return argv
     if step.key == "serve":
+        # No tokens here. They travel in the environment instead -- see
+        # child_env() -- because argv is readable by every local account for
+        # as long as the server runs, and this step is the long-running one.
         argv += ["serve", "--host", state.host.strip() or "127.0.0.1",
-                 "--port", str(_port_of(state.port)),
-                 "--token", state.ingest_token.strip()]
-        if state.admin_token.strip():
-            argv += ["--admin-token", state.admin_token.strip()]
+                 "--port", str(_port_of(state.port))]
         if state.db.strip():
             argv += ["--db", state.db.strip()]
         return argv
@@ -981,6 +981,42 @@ def cli_passthrough(argv: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # The window
 # ---------------------------------------------------------------------------
+
+def child_env(step: Step, state: State) -> dict | None:
+    """The environment for a step's child process, or None to inherit.
+
+    Only `serve` gets anything, and only the two tokens. `coldlight serve`
+    already resolves them from COLDLIGHT_TOKEN and COLDLIGHT_ADMIN_TOKEN --
+    file first, then environment, then the flag -- and the CLI's own --token
+    help says to prefer those because the flag is "visible in `ps` to every
+    local user". This window is written for the operator who will not read
+    that help, so it has to make the safer choice on their behalf rather
+    than offer it.
+
+    A COPY of the current environment, never a replacement: the child needs
+    PATH and the rest of it to start at all.
+
+    A reduction, not a cure, and worth being exact about which. Another
+    process running as this same user can still read the environment of one
+    of its own. What this closes is the much easier read: argv, which any
+    local account can list with `wmic process get CommandLine` on Windows or
+    `ps -ef` on a Unix box, with no privileges at all. The tokens are also
+    inherited by anything the child spawns, which `serve` does not do.
+    """
+    if step.key != "serve":
+        return None
+    env = dict(os.environ)
+    ingest = state.ingest_token.strip()
+    admin = state.admin_token.strip()
+    if ingest:
+        env["COLDLIGHT_TOKEN"] = ingest
+    # Left unset when empty on purpose: `serve` then generates a dashboard
+    # token and prints it, which is the better default. Setting it to ""
+    # would read as "the operator chose an empty one".
+    if admin:
+        env["COLDLIGHT_ADMIN_TOKEN"] = admin
+    return env
+
 
 def popen_kwargs() -> dict:
     """Keep a frozen, console-less build from flashing a window per step.
@@ -1133,7 +1169,8 @@ def launch(argv: list[str] | None = None) -> int:
         try:
             proc = subprocess.Popen(
                 argv_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, cwd=str(Path.cwd()), **popen_kwargs())
+                text=True, bufsize=1, cwd=str(Path.cwd()),
+                env=child_env(step, state), **popen_kwargs())
         except OSError as exc:
             say(f"--- could not start it: {exc} ---")
             return

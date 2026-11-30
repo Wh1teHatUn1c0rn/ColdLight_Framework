@@ -86,8 +86,10 @@ It is written for somebody who has not read this README: every step carries a
 button, a paragraph saying what happens and why it matters, and a **Where to
 get this** note saying where the values in the boxes come from. Every step
 shells out to the same CLI a terminal would call, printing the exact command
-first with passwords hidden — so the window is a way into the tool rather than
-a second implementation of its rules.
+first — so the window is a way into the tool rather than a second
+implementation of its rules. The collector's two tokens travel in the
+environment rather than in that command, where every local account could read
+them for as long as the server ran.
 
 It also freezes into a standalone `.exe`:
 

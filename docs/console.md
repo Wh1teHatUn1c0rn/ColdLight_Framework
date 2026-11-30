@@ -80,8 +80,14 @@ findings come from OSV.dev, NVD and CISA KEV. Wiring one into the other would
 imply a mapping that does not exist.
 
 Each tab runs the CLI as a child process and **prints the exact command
-first**, with the passwords hidden, so the window is a way into the tool
-rather than a layer over it.
+first**, so the window is a way into the tool rather than a layer over it.
+
+The command carries no secrets to hide. The collector's ingest and dashboard
+tokens go to it through `COLDLIGHT_TOKEN` and `COLDLIGHT_ADMIN_TOKEN`, which
+`coldlight serve` has always read, because a token in `--token` is readable by
+every local account for as long as the server runs -- `wmic process get
+CommandLine` on Windows, `ps -ef` elsewhere. The echo used to mask them
+instead, which hid them from a screenshot and from nothing else.
 
 ### Written for somebody who has not read any of this
 
