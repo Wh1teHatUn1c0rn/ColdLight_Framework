@@ -49,6 +49,20 @@ Run `doctor` first: it says which commands will work on this machine before you 
 Everything is read-only except the awareness campaign and `probe`, which require written authorization.
 Full command reference and guides: [`docs/`](docs).
 
+## Commands
+
+26 top-level commands, 42 including subcommands. `--help` works at every level.
+
+| Area | Commands |
+|---|---|
+| Run and report | `assess`, `assurance`, `engagement`, `attest create` / `verify`, `doctor`, `gui` |
+| Code and dependencies | `scan deps`, `scan sbom`, `scan code`, `scan history`, `scan ai`, `scan ioc`, `ioc lint` / `import` |
+| Web and email | `web audit` / `import`, `webscan`, `mail audit` |
+| Vulnerability data | `cve`, `vulns`, `kev`, `vex init` / `validate` / `emit` |
+| Purple team | `detect map` · `rules` · `navigator` · `checklist` · `predict` · `validate` · `outcomes` |
+| Scope-gated testing | `scope`, `probe` |
+| Awareness campaigns | `new`, `validate`, `build`, `serve`, `report`, `purge`, `qr`, `sign` |
+
 ## Install
 
 ```bash
