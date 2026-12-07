@@ -12,6 +12,12 @@ never as a clean result.
 
 Nothing here exploits anything — no payloads, no credential capture, no persistence or evasion.
 
+## Architecture
+
+![ColdLight architecture: inputs, the assessment stages, the assurance ledger and what it produces](docs/architecture.drawio.svg)
+
+The SVG carries its draw.io source, so it opens for editing in [draw.io](https://app.diagrams.net).
+
 ## Quick start
 
 Stdlib-only: no dependencies, no API key, no account.
