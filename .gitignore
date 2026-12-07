@@ -51,6 +51,9 @@ vex_triage.json
 sigma/
 qr.svg
 poster.svg
+# ...except the published sample report, which is meant to be read
+!docs/sample-report/**/report.html
+!docs/sample-report/**/report.md
 
 # Code-signing material -- must never be committed
 *.pfx

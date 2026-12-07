@@ -1,0 +1,24 @@
+"""AI triage of incoming tickets. Each function holds one planted AI/ML flaw."""
+import pickle
+import subprocess
+
+import torch
+from transformers import AutoModelForSequenceClassification
+
+
+def load_classifier(path):
+    with open(path, "rb") as fh:
+        return pickle.load(fh)
+
+
+def load_router(path):
+    return torch.load(path)
+
+
+def load_summariser():
+    return AutoModelForSequenceClassification.from_pretrained(
+        "acme/ticket-summariser", trust_remote_code=True)
+
+
+def apply_suggested_fix(response):
+    subprocess.run(response.text, shell=True)

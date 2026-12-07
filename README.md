@@ -49,6 +49,14 @@ Run `doctor` first: it says which commands will work on this machine before you 
 Everything is read-only except the awareness campaign and `probe`, which require written authorization.
 Full command reference and guides: [`docs/`](docs).
 
+## Proof of concept
+
+`python examples/poc/run_poc.py` builds a throwaway project with 15 planted flaws and assesses it
+twice. A full clone finds all 15, including an AWS key that was deleted but is still in git
+history. A shallow clone, which is what CI checks out by default, reports the history stage
+**FAILED** and exits 2, rather than showing one finding fewer. Walkthrough:
+[examples/poc](examples/poc/README.md). Output: [sample report](docs/sample-report/README.md).
+
 ## Commands
 
 26 top-level commands, 42 including subcommands. `--help` works at every level.
@@ -86,7 +94,7 @@ permitted." Full policy: [SECURITY.md](SECURITY.md).
 pip install ".[dev]" && pytest
 ```
 
-2,305 tests, no network required (every upstream call is stubbed). CI runs the suite on Windows and
+2,498 tests, no network required (every upstream call is stubbed). CI runs the suite on Windows and
 Linux across Python 3.11–3.13, plus packaging and single-file-bundle jobs.
 
 ## License

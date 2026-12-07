@@ -1,0 +1,29 @@
+"""Ticket API. Every function here holds one planted flaw; safe.py does the same jobs safely."""
+import hashlib
+import subprocess
+
+import requests
+import yaml
+
+DATABASE_URL = "postgres://helpdesk:demo-only-password@db.internal:5432/helpdesk"
+
+
+def load_settings(path):
+    with open(path) as fh:
+        return yaml.load(fh)
+
+
+def find_ticket(db, ticket_id):
+    return db.execute(f"SELECT * FROM tickets WHERE id = {ticket_id}")
+
+
+def export_attachment(name):
+    subprocess.run(f"tar czf /tmp/export.tgz {name}", shell=True)
+
+
+def fetch_avatar(url):
+    return requests.get(url, verify=False)
+
+
+def password_digest(password):
+    return hashlib.md5(password.encode()).hexdigest()

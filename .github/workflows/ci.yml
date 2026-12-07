@@ -71,23 +71,25 @@ jobs:
           python -m pip install -e .
 
       - name: Static analysis of our own source
-        # Excludes the tests (full of deliberate vulnerable fixtures) and the
-        # rule definitions themselves, which necessarily contain the patterns
-        # they match. --baseline means this fails only on NEW findings, so an
-        # accepted backlog does not block the build.
+        # Excludes the tests (full of deliberate vulnerable fixtures), the
+        # sample report (it quotes the proof of concept's planted flaws as
+        # evidence) and the rule definitions themselves, which necessarily
+        # contain the patterns they match. --baseline means this fails only on
+        # NEW findings, so an accepted backlog does not block the build.
         run: |
           coldlight scan code . \
             --exclude "tests/*" \
+            --exclude "docs/sample-report/*" \
             --exclude "coldlight_codescan.py" \
             --baseline .coldlight/baseline.json \
             --fail-on medium
 
       - name: Secrets in our own git history
-        # Excludes the tests, which commit deliberate credential-shaped
-        # fixtures. A shallow checkout would make this exit 2, so the
-        # fetch-depth above is load-bearing.
+        # Excludes the tests and the proof-of-concept project templates, which
+        # commit deliberate credential-shaped fixtures. A shallow checkout
+        # would make this exit 2, so the fetch-depth above is load-bearing.
         run: |
-          coldlight scan history .             --exclude "tests/*"             --fail-on critical
+          coldlight scan history . --exclude "tests/*" --exclude "examples/poc/project/*" --fail-on critical
           echo "no committed secrets in reachable history"
 
       - name: Authorization gate refuses by default
